@@ -7,14 +7,14 @@ import emblema from '../assets/kesto-emblema.png'
 /**
  * Portada pública (§6): la primera pantalla que ve quien no tiene sesión.
  *
- * Decide con `useSesion()` —que a su vez lee `/health` y `/auth/session`— si
+ * Decide con `useSesion()` —que consulta `/auth/session` para derivar el modo— si
  * toca enseñar el panel o la portada:
  *
  * - `disabled` o `oidc` con sesión → panel.
  * - `oidc` sin sesión → portada con la marca de Kesto y el botón de entrar, que
  *   navega a `/api/v1/auth/login` (la redirección la hace el servidor).
- * - Mientras `/health` o la sesión no contestan → carga.
- * - Si `/health` falla → error.
+ * - Mientras `/auth/session` no contesta → carga.
+ * - Si `/auth/session` falla → error.
  *
  * No hace peticiones propias: solo las de `useSesion()`.
  */

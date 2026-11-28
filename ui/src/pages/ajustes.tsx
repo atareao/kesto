@@ -25,7 +25,7 @@ import { useBorrarTarget, useTargets } from '../hooks/useTargets'
 import type { Repository, Target } from '../services/api/types'
 import { mensajeDeError } from '../services/errores'
 import { formatearFecha } from '../services/format'
-import { useSalud } from '../services/session'
+import { useSalud, useSesion } from '../services/session'
 
 interface Aviso {
   tipo: 'success' | 'info' | 'error'
@@ -64,13 +64,18 @@ function credencialesDelRepositorio(repositorio: Repository): string {
 /**
  * Ajustes (§6): salud del despliegue y gestión de targets y repositorios.
  *
- * La salud enseña la versión y el modo de autenticación tal como los publica
- * `/health`. El CRUD de targets y repositorios va en modales; los secretos se
- * escriben con `Input.Password` y **nunca** se pintan al leer: lo único que una
+ * La salud enseña la versión; el modo de autenticación se deriva de la
+ * respuesta de `/auth/session`, no de `/health`. El CRUD de targets y
+ * repositorios va en modales; los secretos se escriben con `Input.Password` y **nunca** se pintan al leer: lo único que una
  * lectura dice es si existen.
  */
 export default function Ajustes() {
   const salud = useSalud()
+  const {
+    modo: modoDeAutenticacion,
+    error: errorDeSesion,
+    refrescar: refrescarSesion,
+  } = useSesion()
   const targets = useTargets()
   const repositorios = useRepositorios()
   const borrarTarget = useBorrarTarget()
@@ -85,7 +90,11 @@ export default function Ajustes() {
   const [aviso, setAviso] = useState<Aviso | null>(null)
 
   const modo =
-    salud.data?.auth_mode === 'oidc' ? 'OIDC' : 'Desactivada (desarrollo)'
+    modoDeAutenticacion === 'oidc'
+      ? 'OIDC'
+      : modoDeAutenticacion === 'disabled'
+        ? 'Desactivada (desarrollo)'
+        : 'Cargando…'
 
   const abrirAltaDeTarget = () => {
     setTargetEnEdicion(null)
@@ -271,6 +280,12 @@ export default function Ajustes() {
           titulo="No se pudo consultar la salud del despliegue"
           mensaje={mensajeDeError(salud.error)}
           onReintentar={() => void salud.refetch()}
+        />
+      ) : errorDeSesion !== null ? (
+        <EstadoDeError
+          titulo="No se pudo consultar el modo de autenticación"
+          mensaje={mensajeDeError(errorDeSesion)}
+          onReintentar={refrescarSesion}
         />
       ) : salud.isPending || salud.data === undefined ? (
         <Cargando />
