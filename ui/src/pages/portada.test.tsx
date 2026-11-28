@@ -11,8 +11,6 @@ vi.mock('./dashboard', () => ({
   default: () => <div data-testid="dashboard-de-prueba">Dashboard</div>,
 }))
 
-const SALUD_OIDC = { version: '0.1.0', auth_mode: 'oidc' } as const
-const SALUD_DISABLED = { version: '0.1.0', auth_mode: 'disabled' } as const
 const SESION = { sub: 'ana', email: 'ana@example.org' } as const
 
 type ModoDePrueba = 'disabled' | 'oidc' | 'pendiente'
@@ -28,10 +26,13 @@ function manejador({
   return ({ ruta }) => {
     if (ruta === '/api/v1/health') {
       if (modo === 'pendiente') return new Promise<RespuestaSimulada>(() => {})
-      return { status: 200, data: modo === 'disabled' ? SALUD_DISABLED : SALUD_OIDC }
+      return { status: 200, data: {} }
     }
     if (ruta === '/api/v1/auth/session') {
-      if (sesion === 'pendiente') return new Promise<RespuestaSimulada>(() => {})
+      if (modo === 'disabled') return { status: 404, message: 'ruta no encontrada' }
+      if (modo === 'pendiente' || sesion === 'pendiente') {
+        return new Promise<RespuestaSimulada>(() => {})
+      }
       if (sesion === 'con') return { status: 200, data: SESION }
       return { status: 401, message: 'no hay sesión' }
     }
@@ -77,18 +78,15 @@ describe('Portada', () => {
     expect(await screen.findByRole('heading', { level: 1, name: 'Kesto' })).toBeInTheDocument()
     expect(screen.getByText(/copias de seguridad/i)).toBeInTheDocument()
     expect(screen.queryByTestId('dashboard-de-prueba')).not.toBeInTheDocument()
-    expect(fetch.llamadas.map((llamada) => llamada.ruta)).toEqual([
-      '/api/v1/health',
-      '/api/v1/auth/session',
-    ])
+    expect(fetch.llamadas.map((llamada) => llamada.ruta)).toEqual(['/api/v1/auth/session'])
   })
 
-  it('el botón de entrada navega a /api/v1/auth/login sin pedir nada a la API', async () => {
+  it('el botón de entrada navega a /api/v1/auth/login tras consultar la sesión', async () => {
     const { fetch } = montar({ modo: 'oidc', sesion: 'sin' })
 
     const entrar = await screen.findByRole('link', { name: /entrar/i })
     expect(entrar).toHaveAttribute('href', '/api/v1/auth/login')
-    expect(fetch.llamadas).toHaveLength(2)
+    expect(fetch.llamadas).toHaveLength(1)
   })
 
   it('muestra el logo de la marca y el nombre «Kesto»', async () => {
@@ -124,7 +122,7 @@ describe('Portada', () => {
 
     expect(await screen.findByTestId('dashboard-de-prueba')).toBeInTheDocument()
     expect(screen.queryByRole('heading', { level: 1, name: 'Kesto' })).not.toBeInTheDocument()
-    expect(fetch.llamadas.map((llamada) => llamada.ruta)).toEqual(['/api/v1/health'])
+    expect(fetch.llamadas.map((llamada) => llamada.ruta)).toEqual(['/api/v1/auth/session'])
   })
 
   it('en modo oidc con sesión entra al panel y no pinta la portada', async () => {
@@ -132,13 +130,10 @@ describe('Portada', () => {
 
     expect(await screen.findByTestId('dashboard-de-prueba')).toBeInTheDocument()
     expect(screen.queryByRole('heading', { level: 1, name: 'Kesto' })).not.toBeInTheDocument()
-    expect(fetch.llamadas.map((llamada) => llamada.ruta)).toEqual([
-      '/api/v1/health',
-      '/api/v1/auth/session',
-    ])
+    expect(fetch.llamadas.map((llamada) => llamada.ruta)).toEqual(['/api/v1/auth/session'])
   })
 
-  it('mientras /health no contesta muestra la carga y no la portada', () => {
+  it('mientras la sesión está pendiente muestra la carga y no la portada', () => {
     montar({ modo: 'pendiente' })
 
     expect(screen.getByTestId('cargando')).toBeInTheDocument()
@@ -152,7 +147,7 @@ describe('Portada', () => {
     expect(screen.queryByRole('heading', { level: 1, name: 'Kesto' })).not.toBeInTheDocument()
   })
 
-  it('si /health falla muestra el error y no la portada', async () => {
+  it('si falla la red en /auth/session muestra el error y no la portada', async () => {
     const fetch = instalarFetchFalso(() => {
       throw new TypeError('sin red')
     })

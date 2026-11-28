@@ -38,13 +38,8 @@ function montar(entrada: string) {
   )
 }
 
-const SALUD_OIDC = { version: '0.1.0', auth_mode: 'oidc' } as const
-const SALUD_DISABLED = { version: '0.1.0', auth_mode: 'disabled' } as const
+const SALUD = { version: '0.1.0' } as const
 const SESION = { sub: 'ana', email: 'ana@example.org' } as const
-
-function hayAuth(fetch: ReturnType<typeof instalarFetchFalso>): boolean {
-  return fetch.llamadas.some((llamada) => llamada.ruta.startsWith('/api/v1/auth'))
-}
 
 beforeEach(() => {
   instalarEventSourceFalso()
@@ -61,7 +56,7 @@ afterEach(() => {
 describe('capa de sesión en las rutas', () => {
   it('en modo oidc sin sesión, cargar el panel lleva a la portada pública', async () => {
     const fetch = instalarFetchFalso(({ ruta }) => {
-      if (ruta === '/api/v1/health') return { status: 200, data: SALUD_OIDC }
+      if (ruta === '/api/v1/health') return { status: 200, data: SALUD }
       if (ruta === '/api/v1/auth/session') return { status: 401, message: 'no hay sesión' }
       throw new Error(`ruta inesperada: ${ruta}`)
     })
@@ -82,7 +77,7 @@ describe('capa de sesión en las rutas', () => {
     // La sesión vale al cargar; el servidor la invalida al contestar el listado.
     let sesionValida = true
     const fetch = instalarFetchFalso(({ ruta }) => {
-      if (ruta === '/api/v1/health') return { status: 200, data: SALUD_OIDC }
+      if (ruta === '/api/v1/health') return { status: 200, data: SALUD }
       if (ruta === '/api/v1/auth/session') {
         return sesionValida
           ? { status: 200, data: SESION }
@@ -115,9 +110,10 @@ describe('capa de sesión en las rutas', () => {
     expect(fetch.a('/api/v1/auth/session')).toHaveLength(2)
   })
 
-  it('en modo disabled entra directo y no toca ninguna ruta de /auth', async () => {
+  it('en modo disabled entra directo y no exige inicio de sesión', async () => {
     const fetch = instalarFetchFalso(({ ruta }) => {
-      if (ruta === '/api/v1/health') return { status: 200, data: SALUD_DISABLED }
+      if (ruta === '/api/v1/health') return { status: 200, data: SALUD }
+      if (ruta === '/api/v1/auth/session') return { status: 404, message: 'ruta no encontrada' }
       throw new Error(`ruta inesperada: ${ruta}`)
     })
 
@@ -125,6 +121,6 @@ describe('capa de sesión en las rutas', () => {
 
     expect(await screen.findByRole('heading', { level: 1, name: 'Dashboard' })).toBeInTheDocument()
     expect(screen.queryByRole('link', { name: /entrar/i })).not.toBeInTheDocument()
-    expect(hayAuth(fetch)).toBe(false)
+    expect(fetch.a('/api/v1/auth/session')).toHaveLength(1)
   })
 })

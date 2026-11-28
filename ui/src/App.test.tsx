@@ -18,10 +18,11 @@ import { ProveedorDeTema } from './services/tema'
  * la navegación cambió de ruta sin recargar el documento (es un `MemoryRouter`,
  * así que no hay recarga posible: si la ruta cambia, fue el router).
  *
- * Las rutas van bajo la guarda de sesión (§3.4), así que `/health` se dobla en
- * modo `disabled`: es el modo de desarrollo y el que deja pasar a las pantallas
- * sin capa de sesión. El `App` de antd envuelve el árbol porque el cierre de
- * sesión avisa de sus fallos con `App.useApp().message`.
+ * Las rutas van bajo la guarda de sesión (§3.4), así que en modo `disabled` el
+ * doble contesta `404` a `/auth/session`: es el modo de desarrollo y el que
+ * deja pasar a las pantallas sin exigir inicio de sesión. El `App` de antd
+ * envuelve el árbol porque el cierre de sesión avisa de sus fallos con
+ * `App.useApp().message`.
  */
 function Ubicacion() {
   const { pathname } = useLocation()
@@ -49,9 +50,10 @@ function montar(
   let haySesion = sesion === 'con'
   const fetch = instalarFetchFalso(({ ruta }) => {
     if (ruta === '/api/v1/health') {
-      return { status: 200, data: { version: '0.1.0', auth_mode: modo } }
+      return { status: 200, data: {} }
     }
     if (ruta === '/api/v1/auth/session') {
+      if (modo === 'disabled') return { status: 404, message: 'ruta no encontrada' }
       return haySesion
         ? { status: 200, data: SESION }
         : { status: 401, message: 'no hay sesión' }
