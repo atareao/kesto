@@ -1,14 +1,18 @@
 /**
  * Sesión del panel.
  *
- * El modo lo decide el backend: `GET /api/v1/health` publica `auth_mode`.
+ * El modo se detecta por el comportamiento de `GET /api/v1/auth/session`:
+ * `/health` ya no publica `auth_mode` (SEC-21) y no se lee para decidirlo.
  *
- * - **`disabled`** (desarrollo, sin proveedor de identidad): **no hay capa de
- *   sesión**. Las rutas `/api/v1/auth/*` **no existen** —contestan `404`, no
- *   `401`—, así que el panel no puede llamarlas. Aquí no se llama a ninguna.
- * - **`oidc`**: `GET /api/v1/auth/session` devuelve `{sub, email}` o `401` si no
- *   hay sesión. Un `401` **no se reintenta**: es una respuesta, no un fallo
- *   pasajero, y reintentarlo sería un bucle de peticiones.
+ * - **`oidc`**: `GET /api/v1/auth/session` devuelve `{sub, email}` (`200`), o
+ *   `401` si no hay sesión. Un `401` **no se reintenta**: es una respuesta, no
+ *   un fallo pasajero, y reintentarlo sería un bucle de peticiones.
+ * - **`disabled`** (desarrollo, sin proveedor de identidad): no hay capa de
+ *   sesión y las rutas `/api/v1/auth/*` **no están montadas** —contestan `404`,
+ *   no `401`—. El panel llama igualmente a `/auth/session` para averiguar el
+ *   modo, pero no exige inicio de sesión.
+ * - Cualquier otra respuesta (por ejemplo `500`) es un error: ni sesión activa
+ *   ni modo desactivado.
  *
  * El login y el callback son navegaciones (`302`), no peticiones de datos: se
  * enlazan, no se hacen con `fetch`. La salida sí es una petición: `POST`.
@@ -17,7 +21,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { UseMutationResult, UseQueryResult } from '@tanstack/react-query'
 import { peticion } from './api/client'
-import { esErrorDeSesion } from './api/envelope'
+import { ErrorDeApi, esErrorDeSesion } from './api/envelope'
 import type { Health, ModoDeAutenticacion, Sesion } from './api/types'
 
 /** Clave de caché de `/health`. */
@@ -26,12 +30,12 @@ export const CLAVE_DE_SALUD = ['salud'] as const
 /** Clave de caché de la sesión. */
 export const CLAVE_DE_SESION = ['sesion'] as const
 
-/** `/api/v1/health` — versión y modo de autenticación. */
+/** `/api/v1/health` — versión; ya no publica `auth_mode` (SEC-21). */
 export function obtenerSalud(): Promise<Health> {
   return peticion<Health>('/health')
 }
 
-/** `/api/v1/auth/session` — solo tiene sentido en modo `oidc`. */
+/** `/api/v1/auth/session` — responde siempre; su código determina el modo. */
 export function obtenerSesion(): Promise<Sesion> {
   return peticion<Sesion>('/auth/session')
 }
@@ -42,7 +46,7 @@ export function cerrarLaSesion(): Promise<null> {
 }
 
 export interface EstadoDeSesion {
-  /** `null` mientras `/health` no ha contestado. */
+  /** `null` mientras el resultado de `/auth/session` no permite derivarlo. */
   modo: ModoDeAutenticacion | null
   sesion: Sesion | null
   cargando: boolean
@@ -64,18 +68,15 @@ export function useSalud(): UseQueryResult<Health, Error> {
 }
 
 /**
- * El estado de la sesión del panel, listo para pintar. En modo `disabled`
- * devuelve `modo: 'disabled'` y **no** llama a `/auth/*`.
+ * El estado de la sesión del panel, listo para pintar. Consulta siempre
+ * `/auth/session`: `401` significa modo `oidc` sin sesión y `404`, modo
+ * `disabled`; cualquier otra respuesta se expone como error.
  */
 export function useSesion(): EstadoDeSesion {
   const cliente = useQueryClient()
-  const salud = useSalud()
-  const modo = salud.data?.auth_mode ?? null
-
   const consultaDeSesion = useQuery({
     queryKey: CLAVE_DE_SESION,
     queryFn: obtenerSesion,
-    enabled: modo === 'oidc',
     // Un `401` es una respuesta, no un fallo pasajero: ni se reintenta en la
     // consulta…
     retry: false,
@@ -89,18 +90,26 @@ export function useSesion(): EstadoDeSesion {
     refetchOnMount: false,
   })
 
-  // Un 401 no es un error que enseñar: es «no hay sesión».
-  const error = salud.error ?? (consultaDeSesion.error ?? null)
+  // Un 401 no es un error que enseñar: es «no hay sesión» en modo oidc.
   const esSinSesion = esErrorDeSesion(consultaDeSesion.error)
+  // Un 404 dice que la ruta de sesión no está montada: modo disabled.
+  const esModoDesactivado =
+    consultaDeSesion.error instanceof ErrorDeApi && consultaDeSesion.error.status === 404
+  const modo: ModoDeAutenticacion | null =
+    consultaDeSesion.isSuccess || esSinSesion
+      ? 'oidc'
+      : esModoDesactivado
+        ? 'disabled'
+        : null
 
   return {
     modo,
     // Tras un `401` de la relectura, TanStack Query conserva el `data` anterior:
     // `sinSesion` manda y la sesión se publica como ausente, no obsoleta.
     sesion: esSinSesion ? null : (consultaDeSesion.data ?? null),
-    cargando: salud.isPending || (modo === 'oidc' && consultaDeSesion.isPending),
+    cargando: consultaDeSesion.isPending,
     sinSesion: esSinSesion,
-    error: esSinSesion ? null : error,
+    error: esSinSesion || esModoDesactivado ? null : consultaDeSesion.error,
     refrescar: () => {
       void cliente.invalidateQueries({ queryKey: CLAVE_DE_SESION })
     },

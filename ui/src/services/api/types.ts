@@ -13,7 +13,10 @@
  * se guardan en el navegador.
  */
 
-/** Modo de autenticación del backend, tal cual lo publica `/health`. */
+/**
+ * Modo de autenticación del backend. SEC-21 lo retiró de `/health`: ahora se
+ * deriva de la respuesta de `/auth/session`.
+ */
 export type ModoDeAutenticacion = 'disabled' | 'oidc'
 
 /** Clase de origen de una copia. Es el `CHECK` de `targets.target_type` (§3). */
@@ -350,15 +353,19 @@ export interface ListadoDeRestauraciones {
 
 // ─── Salud y sesión ──────────────────────────────────────────────────────────
 
-/** `GET /api/v1/health`. `auth_mode` decide si el panel tiene capa de sesión. */
+/**
+ * `GET /api/v1/health`. Desde SEC-21 el cuerpo es `{}`: ni la versión ni el
+ * modo son garantizados, y el panel no lee `auth_mode` para decidir la capa de
+ * sesión.
+ */
 export interface Health {
-  version: string
-  auth_mode: ModoDeAutenticacion
+  version?: string
+  auth_mode?: ModoDeAutenticacion
 }
 
 /**
- * `GET /api/v1/auth/session` (200). En modo `disabled` esa ruta **no existe**
- * —contesta `404`, no `401`—, así que el panel no puede llamarla.
+ * `GET /api/v1/auth/session` (200). El panel consulta esta ruta también en modo
+ * `disabled`: allí contesta `404`, no `401`.
  */
 export interface Sesion {
   sub: string
