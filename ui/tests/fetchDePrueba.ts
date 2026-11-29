@@ -19,6 +19,8 @@ export interface LlamadaDePrueba {
   method: string
   /** Cuerpo JSON ya parseado, o `undefined` si la petición no llevaba. */
   cuerpo: unknown
+  /** Señal de cancelación que la petición recibió, si la llevaba. */
+  signal?: AbortSignal
 }
 
 /** Lo que devuelve el manejador para una llamada. */
@@ -57,7 +59,7 @@ export function instalarFetchFalso(manejador: ManejadorDeFetch): FetchFalso {
     const method = init?.method ?? 'GET'
     const cuerpo = typeof init?.body === 'string' ? (JSON.parse(init.body) as unknown) : undefined
 
-    const llamada: LlamadaDePrueba = { url, ruta, method, cuerpo }
+    const llamada: LlamadaDePrueba = { url, ruta, method, cuerpo, signal: init?.signal ?? undefined }
     llamadas.push(llamada)
 
     const respuesta = await manejador(llamada)

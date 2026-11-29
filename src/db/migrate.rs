@@ -162,6 +162,7 @@ mod tests {
     use sqlx::Row;
     use sqlx::SqlitePool;
     use sqlx::migrate::{Migration, Migrator};
+    use uuid::Uuid;
 
     use crate::db::{abrir, preparar, preparar_con};
     use crate::test_support::{DirectorioDePrueba, config_con_dsn, directorio_de_prueba};
@@ -373,6 +374,9 @@ mod tests {
                     // reconstruye la `0007` para hacerla obligatoria y única: sigue en la última
                     // posición, porque el orden declarado no cambió, pero deja de ser anulable.
                     columna("name", "TEXT", true, None),
+                    // La `0011` (issue #226) añade la lista por tarea detrás del nombre:
+                    // obligatoria, con `'[]'` por defecto y `CHECK(json_valid(...))`.
+                    columna("stop_containers", "TEXT", true, Some("'[]'")),
                 ],
             ),
             (
@@ -753,7 +757,9 @@ mod tests {
         }
 
         // La migración, sobre esa misma base con las filas dentro.
-        super::aplicar(&pool, &super::migrador())
+        // Se aplica solo hasta la 0007: la 0011 añade `stop_containers` detrás de
+        // `name`, y esta prueba de caracterización fija la posición que dejó la 0007.
+        super::aplicar(&pool, &migrador_hasta(7))
             .await
             .expect("la 0007 tiene que aplicarse sobre una base llevada hasta la 0006");
 
@@ -2210,7 +2216,7 @@ mod tests {
     fn los_checksums_de_las_migraciones_no_cambian() {
         // (versión, descripción, checksum en hexadecimal). El orden es el de
         // `migrator().iter()`, que es el de la versión.
-        let esperadas: [(i64, &str, &str); 10] = [
+        let esperadas: [(i64, &str, &str); 11] = [
             (
                 1,
                 "init",
@@ -2261,6 +2267,11 @@ mod tests {
                 "sesiones revocadas",
                 "74973b5396df54585f90f56d5d729c459ac3491e94a009e8ce63cccaca98ca7bb4edb8dc428cf16ce36a8eadebf5ad8e",
             ),
+            (
+                11,
+                "job stop containers",
+                "131375698ecaac0f38e86c0f7d1764894089a3964c11d5c4b7ff6b173e43a08da00a8700628cf0a612a3ed03fc879362",
+            ),
         ];
 
         // El migrador en una variable: `iter()` presta las migraciones que viven en él.
@@ -2289,5 +2300,94 @@ mod tests {
                 descripcion_real
             );
         }
+    }
+
+    /// `0011` — La columna existe, es obligatoria y solo admite JSON válido.
+    #[tokio::test]
+    async fn la_0011_anade_stop_containers_como_json_obligatorio() {
+        let (_directorio, pool) = base_migrada().await;
+
+        let columna = columnas_de(&pool, "backup_jobs")
+            .await
+            .into_iter()
+            .find(|nombre| nombre == "stop_containers")
+            .expect("la 0011 tiene que añadir la columna a backup_jobs");
+
+        assert_eq!(columna, "stop_containers");
+
+        let valor: String = sqlx::query_scalar(
+            "SELECT dflt_value FROM pragma_table_info('backup_jobs') WHERE name = 'stop_containers'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("el valor por defecto se puede leer");
+        assert_eq!(valor, "'[]'");
+
+        padres_de_la_tarea(&pool).await;
+        let id = Uuid::new_v4().to_string();
+        sembrar_tarea(&pool, &id, Some("tarea-de-la-0011")).await;
+        let rechazo =
+            sqlx::query("UPDATE backup_jobs SET stop_containers = 'no-es-json' WHERE id = ?1")
+                .bind(&id)
+                .execute(&pool)
+                .await;
+        assert!(rechazo.is_err(), "el CHECK(json_valid(...)) no se aplica");
+    }
+
+    /// `0011` — Las tareas que ya existían heredan el valor inicial de la variable.
+    #[tokio::test]
+    async fn la_0011_traslada_el_valor_inicial_a_las_tareas_ya_existentes() {
+        let directorio = directorio_de_prueba();
+        let pool_antes = preparar_con(&config_con_dsn(&directorio.dsn()), &migrador_hasta(10))
+            .await
+            .expect("la base de partida se queda en la 0010");
+        padres_de_la_tarea(&pool_antes).await;
+        let id = Uuid::new_v4().to_string();
+        sembrar_tarea(&pool_antes, &id, Some("tarea-anterior-a-la-0011")).await;
+        pool_antes.close().await;
+
+        let mut config = config_con_dsn(&directorio.dsn());
+        config.stop_containers = vec!["gitea".to_owned(), "web".to_owned()];
+        let pool = preparar(&config)
+            .await
+            .expect("la 0011 se aplica sobre la base antigua");
+
+        let guardado: String =
+            sqlx::query_scalar("SELECT stop_containers FROM backup_jobs WHERE id = ?1")
+                .bind(&id)
+                .fetch_one(&pool)
+                .await
+                .expect("la tarea anterior sigue ahí");
+        assert_eq!(guardado, "[\"gitea\",\"web\"]");
+    }
+
+    /// La variable es el estado **inicial**, no una fuente permanente.
+    #[tokio::test]
+    async fn la_variable_no_reescribe_la_lista_de_una_tarea_ya_migrada() {
+        let directorio = directorio_de_prueba();
+        let pool_antes = preparar_con(&config_con_dsn(&directorio.dsn()), &migrador_hasta(10))
+            .await
+            .expect("la base de partida se queda en la 0010");
+        padres_de_la_tarea(&pool_antes).await;
+        let id = Uuid::new_v4().to_string();
+        sembrar_tarea(&pool_antes, &id, Some("tarea-anterior-a-la-0011")).await;
+        pool_antes.close().await;
+
+        let mut primera = config_con_dsn(&directorio.dsn());
+        primera.stop_containers = vec!["gitea".to_owned()];
+        let pool = preparar(&primera).await.expect("primera apertura");
+        pool.close().await;
+
+        let mut segunda = config_con_dsn(&directorio.dsn());
+        segunda.stop_containers = vec!["otro-contenedor".to_owned()];
+        let pool = preparar(&segunda).await.expect("segunda apertura");
+
+        let guardado: String =
+            sqlx::query_scalar("SELECT stop_containers FROM backup_jobs WHERE id = ?1")
+                .bind(&id)
+                .fetch_one(&pool)
+                .await
+                .expect("la tarea sigue ahí");
+        assert_eq!(guardado, "[\"gitea\"]");
     }
 }

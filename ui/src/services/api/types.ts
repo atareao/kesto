@@ -157,6 +157,8 @@ export interface Job {
   keep_weekly: number
   keep_monthly: number
   enabled: boolean
+  /** Nombres de contenedores a parar y reiniciar alrededor de la copia. */
+  stop_containers: string[]
   /** RFC3339, en UTC. */
   created_at: string
 }
@@ -176,6 +178,21 @@ export interface AltaJob {
   keep_weekly: number
   keep_monthly: number
   enabled: boolean
+  /**
+   * Nombres de contenedores a parar durante la copia. Viaja siempre como array:
+   * vacío cuando la tarea no para ninguno.
+   */
+  stop_containers: string[]
+}
+
+/**
+ * `GET /api/v1/containers`: catálogo del motor para el selector de tareas.
+ * `state` es el estado del contenedor tal cual lo publica el daemon.
+ */
+export interface Contenedor {
+  name: string
+  state: string
+  labels: Record<string, string>
 }
 
 /**

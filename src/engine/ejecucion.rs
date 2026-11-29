@@ -232,27 +232,47 @@ fn ejecutar_con<C, F, G>(
     // Sin él, dos copias de repositorios distintos detendrían y reiniciarían los mismos
     // contenedores a la vez. Se toma aquí, dentro del worker, y nunca lo antes: ningún hilo
     // que tenga otro candado lo adquiere, así que no hay inversión.
-    static CANDADO_DE_CONTENEDORES: Mutex<()> = Mutex::new(());
-
-    let _candado = (!contexto.ajustes.stop_containers.is_empty()).then(|| {
-        CANDADO_DE_CONTENEDORES
-            .lock()
-            .unwrap_or_else(|veneno| veneno.into_inner())
-    });
-
-    let cierre = match copiar_con_contenedores(
-        contexto,
-        fila,
-        &en_vivo,
-        repository_id,
-        fabrica_de_control,
-        correr,
-    ) {
-        Ok(cierre) => cierre,
-        Err(motivo) => {
-            tracing::error!(execution_id = %fila.id, %motivo);
-            Cierre::fallida(recortar(&motivo))
+    // Sin este candado, dos copias de repositorios distintos detendrían y reiniciarían
+    // los mismos contenedores a la vez. Se toma dentro del worker y nunca antes.
+    let (contenedores, objetivo, fallo_de_lectura) = match contexto.en_la_base(async {
+        let Some(tarea) = contexto.dependencias.tareas.leer(&fila.job_id).await? else {
+            return Err(crate::db::DbError::Consulta {
+                consulta: "lectura de la tarea de una ejecución",
+                causa: sqlx::Error::RowNotFound,
+            });
+        };
+        let target = contexto
+            .dependencias
+            .targets
+            .leer(&tarea.target_id)
+            .await?
+            .and_then(|fila| fila.container_name);
+        Ok((tarea.stop_containers, target, None))
+    }) {
+        Ok(datos) => datos,
+        Err(causa) => {
+            let motivo = format!("no se pudo leer la lista de contenedores de la tarea: {causa}");
+            tracing::error!(%motivo, "la ejecución no puede empezar sin saber qué parar");
+            (Vec::new(), None, Some(recortar(&motivo)))
         }
+    };
+
+    let cierre = match fallo_de_lectura {
+        Some(motivo) => Cierre::fallida(motivo),
+        None => match con_candado_si_hay_paradas(&contenedores, || {
+            copiar_con_contenedores(
+                fabrica_de_control,
+                || correr(contexto, fila, &en_vivo, repository_id),
+                &contenedores,
+                objetivo.as_deref(),
+            )
+        }) {
+            Ok(cierre) => cierre,
+            Err(motivo) => {
+                tracing::error!(execution_id = %fila.id, %motivo);
+                Cierre::fallida(recortar(&motivo))
+            }
+        },
     };
 
     // 8. La fila, con lo que se haya medido: los contadores se escriben también cuando la copia
@@ -279,30 +299,62 @@ fn ejecutar_con<C, F, G>(
 /// contenedor— llegan como `Err` para que [`ejecutar_con`] escriba el final fallido en vez de
 /// abandonar la fila en `running`. La guardia que reinicia los contenedores se crea **después**
 /// del stop: si este falla, [`detener_contenedores`] ya devolvió los suyos a su estado.
+/// Toma el candado global solo cuando hay contenedores que parar.
+///
+/// El `Mutex` es de proceso y no de tarea: dos workers de repositorios distintos
+/// podrían parar el mismo contenedor a la vez si no se serializaran aquí.
+fn con_candado_si_hay_paradas<T>(contenedores: &[String], operacion: impl FnOnce() -> T) -> T {
+    static CANDADO_DE_CONTENEDORES: Mutex<()> = Mutex::new(());
+
+    let _candado = (!contenedores.is_empty()).then(|| {
+        CANDADO_DE_CONTENEDORES
+            .lock()
+            .unwrap_or_else(|veneno| veneno.into_inner())
+    });
+    operacion()
+}
+
+/// El ciclo completo de la copia, con el control y la copia inyectados.
 fn copiar_con_contenedores<C, F, G>(
-    contexto: &Contexto,
-    fila: &Ejecucion,
-    en_vivo: &Arc<EnVivo>,
-    repository_id: Uuid,
     fabrica_de_control: G,
     correr: F,
+    contenedores: &[String],
+    objetivo: Option<&str>,
 ) -> Result<Cierre, String>
 where
     C: ControlDeContenedores,
     G: FnOnce() -> Result<C, String>,
-    F: FnOnce(&Contexto, &Ejecucion, &Arc<EnVivo>, Uuid) -> Cierre,
+    F: FnOnce() -> Cierre,
 {
-    if contexto.ajustes.stop_containers.is_empty() {
-        return Ok(correr(contexto, fila, en_vivo, repository_id));
+    if contenedores.is_empty() {
+        return Ok(correr());
     }
 
     let control = fabrica_de_control()?;
-    let detenidos = detener_contenedores(&control, &contexto.ajustes.stop_containers)?;
+    let candidatos: Vec<&String> = contenedores
+        .iter()
+        .filter(|nombre| {
+            !crate::ipc::INFRAESTRUCTURA.contains(&nombre.as_str())
+                && Some(nombre.as_str()) != objetivo
+        })
+        .collect();
+    // El catálogo se vuelve a preguntar al motor aquí: una tarea puede haberse
+    // editado o un contenedor puede haberse caído desde que se guardó la lista.
+    let mut en_marcha = Vec::new();
+    for nombre in candidatos {
+        let estado = control.estado(nombre).map_err(|causa| {
+            format!("no se pudo comprobar el estado de `{nombre}` antes del backup: {causa}")
+        })?;
+        if estado == "running" {
+            en_marcha.push(nombre.clone());
+        }
+    }
+    let detenidos = detener_contenedores_en_copia(&control, &en_marcha, objetivo)?;
 
     // RAII: mientras la guardia esté viva, cualquier salida —incluido un pánico de `correr`
     // que `cola.rs` recoge fuera— reinicia los contenedores que se detuvieron.
     let mut guardia = GuardiaDeContenedores::nuevo(&control, detenidos);
-    let cierre = correr(contexto, fila, en_vivo, repository_id);
+    let cierre = correr();
     let aviso = guardia.reiniciar();
 
     Ok(cierre.con_aviso(aviso))
@@ -1549,6 +1601,15 @@ fn candado<T>(candado: &Mutex<T>) -> MutexGuard<'_, T> {
 trait ControlDeContenedores {
     /// Detiene un contenedor y devuelve el motivo si no se pudo.
     fn detener(&self, contenedor: &str) -> Result<(), String>;
+    /// Detiene un contenedor declarando el target de la copia, para que el motor
+    /// pueda excluirlo aunque no figure en su lista global.
+    fn detener_con(&self, contenedor: &str, _objetivo: Option<&str>) -> Result<(), String> {
+        self.detener(contenedor)
+    }
+    /// Estado actual del contenedor, vuelto a preguntar al motor en la ejecución.
+    fn estado(&self, _contenedor: &str) -> Result<String, String> {
+        Ok("running".to_owned())
+    }
     /// Arranca un contenedor y devuelve el motivo si no se pudo.
     fn arrancar(&self, contenedor: &str) -> Result<(), String>;
 }
@@ -1564,6 +1625,25 @@ impl ControlDeContenedores for ControlDelCliente<'_> {
         self.contexto
             .en_la_base(self.cliente.stop_container(contenedor))
             .map_err(|causa| causa.to_string())
+    }
+
+    fn detener_con(&self, contenedor: &str, objetivo: Option<&str>) -> Result<(), String> {
+        self.contexto
+            .en_la_base(self.cliente.stop_container_con_target(contenedor, objetivo))
+            .map_err(|causa| causa.to_string())
+    }
+
+    fn estado(&self, contenedor: &str) -> Result<String, String> {
+        let objetivo = contenedor.trim_start_matches('/').to_owned();
+        let catalogo = self
+            .contexto
+            .en_la_base(self.cliente.listar_contenedores())
+            .map_err(|causa| causa.to_string())?;
+        Ok(catalogo
+            .into_iter()
+            .find(|entry| entry.nombre.trim_start_matches('/') == objetivo)
+            .map(|entry| entry.estado)
+            .unwrap_or_else(|| "absent".to_owned()))
     }
 
     fn arrancar(&self, contenedor: &str) -> Result<(), String> {
@@ -1586,16 +1666,46 @@ fn reiniciar_contenedor(control: &dyn ControlDeContenedores, contenedor: &str) -
     None
 }
 
+/// Detiene los contenedores de una copia, rechazando el target y la infraestructura.
+fn detener_contenedores_en_copia<'a>(
+    control: &dyn ControlDeContenedores,
+    contenedores: &'a [String],
+    objetivo: Option<&str>,
+) -> Result<Vec<&'a str>, String> {
+    let mut candidatos = Vec::new();
+    for contenedor in contenedores {
+        let excluido = crate::ipc::INFRAESTRUCTURA.contains(&contenedor.as_str())
+            || objetivo == Some(contenedor.as_str());
+        if !excluido && !candidatos.contains(&contenedor.as_str()) {
+            candidatos.push(contenedor.as_str());
+        }
+    }
+    detener_contenedores_impl(control, candidatos, objetivo)
+}
+
 /// Detiene los contenedores indicados y devuelve prestados los que se han detenido.
+#[cfg(test)]
 fn detener_contenedores<'a>(
     control: &dyn ControlDeContenedores,
     contenedores: &'a [String],
 ) -> Result<Vec<&'a str>, String> {
+    detener_contenedores_impl(
+        control,
+        contenedores.iter().map(String::as_str).collect(),
+        None,
+    )
+}
+
+fn detener_contenedores_impl<'a>(
+    control: &dyn ControlDeContenedores,
+    contenedores: Vec<&'a str>,
+    objetivo: Option<&str>,
+) -> Result<Vec<&'a str>, String> {
     let mut detenidos = Vec::new();
 
     for contenedor in contenedores {
-        match control.detener(contenedor) {
-            Ok(()) => detenidos.push(contenedor.as_str()),
+        match control.detener_con(contenedor, objetivo) {
+            Ok(()) => detenidos.push(contenedor),
             Err(causa) => {
                 let avisos: Vec<_> = detenidos
                     .iter()
@@ -1666,6 +1776,8 @@ impl<C: ControlDeContenedores + ?Sized> Drop for GuardiaDeContenedores<'_, C> {
 #[cfg(test)]
 mod tests_de_contenedores {
     use std::cell::RefCell;
+    use std::sync::Arc;
+    use std::time::Duration;
 
     use time::OffsetDateTime;
     use uuid::Uuid;
@@ -1686,6 +1798,8 @@ mod tests_de_contenedores {
         arrancados: RefCell<Vec<String>>,
         fallan_al_detener: Vec<String>,
         fallan_al_arrancar: Vec<String>,
+        estados: Vec<(String, String)>,
+        fallan_al_consultar: Vec<String>,
     }
 
     impl ControlFalso {
@@ -1695,7 +1809,23 @@ mod tests_de_contenedores {
                 arrancados: RefCell::new(Vec::new()),
                 fallan_al_detener: Vec::new(),
                 fallan_al_arrancar: Vec::new(),
+                estados: Vec::new(),
+                fallan_al_consultar: Vec::new(),
             }
+        }
+
+        fn con_fallo_al_consultar(mut self, contenedor: &str) -> Self {
+            self.fallan_al_consultar.push(contenedor.to_owned());
+            self
+        }
+
+        /// Simula el catálogo vivo: solo los nombres here están en marcha.
+        fn con_estados(mut self, estados: &[(&str, &str)]) -> Self {
+            self.estados = estados
+                .iter()
+                .map(|(nombre, estado)| ((*nombre).to_owned(), (*estado).to_owned()))
+                .collect();
+            self
         }
 
         fn con_fallo_al_detener(mut self, contenedor: &str) -> Self {
@@ -1710,6 +1840,22 @@ mod tests_de_contenedores {
     }
 
     impl ControlDeContenedores for ControlFalso {
+        fn estado(&self, contenedor: &str) -> Result<String, String> {
+            if self
+                .fallan_al_consultar
+                .iter()
+                .any(|nombre| nombre == contenedor)
+            {
+                return Err("el motor no contestó al catálogo".to_owned());
+            }
+            Ok(self
+                .estados
+                .iter()
+                .find(|(nombre, _)| nombre == contenedor)
+                .map(|(_, estado)| estado.clone())
+                .unwrap_or_else(|| "absent".to_owned()))
+        }
+
         fn detener(&self, contenedor: &str) -> Result<(), String> {
             if self.fallan_al_detener.iter().any(|c| c == contenedor) {
                 return Err(format!("fallo simulado al detener `{contenedor}`"));
@@ -1827,6 +1973,14 @@ mod tests_de_contenedores {
             (**self).detener(contenedor)
         }
 
+        fn detener_con(&self, contenedor: &str, objetivo: Option<&str>) -> Result<(), String> {
+            (**self).detener_con(contenedor, objetivo)
+        }
+
+        fn estado(&self, contenedor: &str) -> Result<String, String> {
+            (**self).estado(contenedor)
+        }
+
         fn arrancar(&self, contenedor: &str) -> Result<(), String> {
             (**self).arrancar(contenedor)
         }
@@ -1836,7 +1990,10 @@ mod tests_de_contenedores {
     ///
     /// El runtime se construye **fuera** de otro runtime: `Contexto::en_la_base` entra en él con
     /// `block_on`, y hacer eso desde dentro del propio executor es el pánico que el módulo
-    /// prohíbe. Con `current_thread` basta `enable_all` para las migraciones y las consultas.
+    /// prohíbe. Es multi-hilo y no `current_thread`: la lectura de la tarea añade un `block_on`
+    /// más por ejecución, y con un solo hilo de executor esa lectura se queda esperando a una
+    /// tarea de la base que solo puede avanzar en el mismo hilo cuando la suite corre con
+    /// trabajadores del motor compartiendo el proceso.
     struct Aparato {
         contexto: Contexto,
         db: EstadoDeBase,
@@ -1846,7 +2003,8 @@ mod tests_de_contenedores {
 
     impl Aparato {
         fn nuevo(contenedores: &[&str]) -> Self {
-            let runtime = tokio::runtime::Builder::new_current_thread()
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
                 .enable_all()
                 .build()
                 .expect("el runtime de la prueba debe construirse fuera de otro runtime");
@@ -1879,6 +2037,12 @@ mod tests_de_contenedores {
         /// Una fila `pending` con su tarea, su target y su repositorio: la clave foránea del §3
         /// exige las tres cosas aunque la copia se inyecte.
         fn fila_pendiente(&self) -> Ejecucion {
+            self.fila_pendiente_con(&[], None)
+        }
+
+        /// Una fila `pending` cuya tarea lleva la lista de contenedores dada y
+        /// cuyo target apunta al contenedor que se quiere excluir.
+        fn fila_pendiente_con(&self, contenedores: &[&str], target: Option<&str>) -> Ejecucion {
             self.runtime.block_on(async {
                 let repositorio = self
                     .db
@@ -1901,7 +2065,7 @@ mod tests_de_contenedores {
                     .alta(AltaDeTarget {
                         name: "target-de-prueba".to_owned(),
                         target_type: TipoDeTarget::Directory,
-                        container_name: None,
+                        container_name: target.map(ToOwned::to_owned),
                         db_user: None,
                         db_password: None,
                         db_name: None,
@@ -1923,6 +2087,10 @@ mod tests_de_contenedores {
                         keep_monthly: 12,
                         enabled: true,
                         name: "tarea-de-prueba".to_owned(),
+                        stop_containers: contenedores
+                            .iter()
+                            .map(|nombre| (*nombre).to_owned())
+                            .collect(),
                     })
                     .await
                     .expect("el alta de la tarea no puede fallar");
@@ -1945,9 +2113,8 @@ mod tests_de_contenedores {
         }
 
         fn fila_final(&self, id: &Uuid) -> Ejecucion {
-            self.runtime
-                .block_on(self.db.ejecuciones.leer(id))
-                .expect("la lectura de la fila final no puede fallar")
+            let fila = self.runtime.block_on(self.db.ejecuciones.leer(id));
+            fila.expect("la lectura de la fila final no puede fallar")
                 .expect("la fila de la ejecución tiene que seguir en la base")
         }
     }
@@ -1955,9 +2122,11 @@ mod tests_de_contenedores {
     /// Un fallo al detener aborta la copia y deja la fila cerrada, con su `finished_at`.
     #[test]
     fn un_fallo_al_detener_cierra_la_fila_y_reanima_los_detenidos() {
-        let aparato = Aparato::nuevo(&["web", "db"]);
-        let fila = aparato.fila_pendiente();
-        let control = ControlFalso::nuevo().con_fallo_al_detener("db");
+        let aparato = Aparato::nuevo(&[]);
+        let fila = aparato.fila_pendiente_con(&["web", "db"], None);
+        let control = ControlFalso::nuevo()
+            .con_estados(&[("web", "running"), ("db", "running")])
+            .con_fallo_al_detener("db");
 
         ejecutar_con(
             &aparato.contexto,
@@ -1994,9 +2163,9 @@ mod tests_de_contenedores {
     /// Un fallo de la copia no deja ningún contenedor detenido.
     #[test]
     fn un_fallo_de_la_copia_reinicia_todos_los_contenedores() {
-        let aparato = Aparato::nuevo(&["web", "db"]);
-        let fila = aparato.fila_pendiente();
-        let control = ControlFalso::nuevo();
+        let aparato = Aparato::nuevo(&[]);
+        let fila = aparato.fila_pendiente_con(&["web", "db"], None);
+        let control = ControlFalso::nuevo().con_estados(&[("web", "running"), ("db", "running")]);
 
         ejecutar_con(
             &aparato.contexto,
@@ -2028,9 +2197,9 @@ mod tests_de_contenedores {
     /// El pánico de `correr` también suelta la guardia: no llega al reinicio normal.
     #[test]
     fn un_panico_de_la_copia_reinicia_los_contenedores_al_solter_la_guardia() {
-        let aparato = Aparato::nuevo(&["web", "db"]);
-        let fila = aparato.fila_pendiente();
-        let control = ControlFalso::nuevo();
+        let aparato = Aparato::nuevo(&[]);
+        let fila = aparato.fila_pendiente_con(&["web", "db"], None);
+        let control = ControlFalso::nuevo().con_estados(&[("web", "running"), ("db", "running")]);
 
         let resultado = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             ejecutar_con(
@@ -2059,9 +2228,11 @@ mod tests_de_contenedores {
     /// publica para que el operador sepa que tiene que reactivar el contenedor a mano.
     #[test]
     fn un_reinicio_fallido_avis_sin_cambiar_el_exito_de_la_copia() {
-        let aparato = Aparato::nuevo(&["web", "db"]);
-        let fila = aparato.fila_pendiente();
-        let control = ControlFalso::nuevo().con_fallo_al_arrancar("db");
+        let aparato = Aparato::nuevo(&[]);
+        let fila = aparato.fila_pendiente_con(&["web", "db"], None);
+        let control = ControlFalso::nuevo()
+            .con_estados(&[("web", "running"), ("db", "running")])
+            .con_fallo_al_arrancar("db");
         let mut receptor = aparato
             .contexto
             .hub
@@ -2115,6 +2286,209 @@ mod tests_de_contenedores {
             }),
             "el aviso tiene que publicarse como evento de la ejecución: {avisos:?}"
         );
+    }
+
+    /// La lista la decide la tarea, no la configuración global, y el estado se
+    /// vuelve a mirar al ejecutar.
+    #[test]
+    fn la_lista_de_la_tarea_respeta_el_estado_real_y_no_usa_la_global() {
+        let aparato = Aparato::nuevo(&["contenedor-global"]);
+        let fila = aparato.fila_pendiente_con(&["gitea", "gitea-db"], Some("gitea-db"));
+        let control =
+            ControlFalso::nuevo().con_estados(&[("gitea", "running"), ("gitea-db", "exited")]);
+
+        ejecutar_con(
+            &aparato.contexto,
+            &fila,
+            Uuid::new_v4(),
+            || Ok(&control),
+            |_contexto, _fila, _en_vivo, _repository_id| {
+                Cierre::hecha(&CopiaHecha {
+                    id: "instantanea-de-prueba".to_owned(),
+                    ficheros: 1,
+                    bytes: 10,
+                    sin_cambios: false,
+                })
+            },
+        );
+
+        assert_eq!(
+            *control.detenidos.borrow(),
+            vec!["gitea".to_owned()],
+            "solo se para quien seguía en marcha y estaba en la lista de la tarea"
+        );
+        assert_eq!(
+            *control.arrancados.borrow(),
+            vec!["gitea".to_owned()],
+            "quien ya estaba parado no se reinicia"
+        );
+    }
+
+    /// El target y la infraestructura se excluyen también en el motor.
+    #[test]
+    fn el_target_y_la_infraestructura_no_se_paran() {
+        let aparato = Aparato::nuevo(&[]);
+        let fila = aparato.fila_pendiente_con(
+            &[
+                "gitea",
+                "gitea-db",
+                "kesto",
+                "kesto-motor",
+                "kesto-ipc-init",
+            ],
+            Some("gitea-db"),
+        );
+        let control = ControlFalso::nuevo().con_estados(&[
+            ("gitea", "running"),
+            ("gitea-db", "running"),
+            ("kesto", "running"),
+            ("kesto-motor", "running"),
+            ("kesto-ipc-init", "running"),
+        ]);
+
+        ejecutar_con(
+            &aparato.contexto,
+            &fila,
+            Uuid::new_v4(),
+            || Ok(&control),
+            |_contexto, _fila, _en_vivo, _repository_id| {
+                Cierre::fallida("copia fallida".to_owned())
+            },
+        );
+
+        assert_eq!(
+            *control.detenidos.borrow(),
+            vec!["gitea".to_owned()],
+            "el target y Kesto nunca se paran, vengan o no en la lista"
+        );
+    }
+
+    /// Un fallo parcial al parar devuelve los ya parados y cierra la fila.
+    #[test]
+    fn un_fallo_parcial_con_la_lista_de_la_tarea_reinicia_y_no_archiva() {
+        let aparato = Aparato::nuevo(&[]);
+        let fila = aparato.fila_pendiente_con(&["gitea", "gitea_runner"], None);
+        let control = ControlFalso::nuevo()
+            .con_estados(&[("gitea", "running"), ("gitea_runner", "running")])
+            .con_fallo_al_detener("gitea_runner");
+
+        ejecutar_con(
+            &aparato.contexto,
+            &fila,
+            Uuid::new_v4(),
+            || Ok(&control),
+            |_contexto, _fila, _en_vivo, _repository_id| panic!("la copia no tenía que empezar"),
+        );
+
+        let final_de_la_fila = aparato.fila_final(&fila.id);
+        assert_eq!(final_de_la_fila.status, Estado::Failed);
+        assert!(final_de_la_fila.snapshot_id.is_none());
+        assert!(
+            final_de_la_fila
+                .error_message
+                .as_deref()
+                .is_some_and(|motivo| motivo.contains("gitea_runner"))
+        );
+        assert_eq!(
+            *control.arrancados.borrow(),
+            vec!["gitea".to_owned()],
+            "el rollback no toca al que nunca se paró"
+        );
+    }
+
+    /// El candado global solo se toma para listas no vacías.
+    #[test]
+    fn las_listas_no_vacias_se_serializan_y_las_vacias_no() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let activos = Arc::new(AtomicUsize::new(0));
+        let tope = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|alcance| {
+            for _ in 0..2 {
+                let activos = Arc::clone(&activos);
+                let tope = Arc::clone(&tope);
+                alcance.spawn(move || {
+                    super::con_candado_si_hay_paradas(&["gitea".to_owned()], || {
+                        let ahora = activos.fetch_add(1, Ordering::SeqCst) + 1;
+                        tope.fetch_max(ahora, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(20));
+                        activos.fetch_sub(1, Ordering::SeqCst);
+                    });
+                });
+            }
+        });
+        assert_eq!(
+            tope.load(Ordering::SeqCst),
+            1,
+            "dos copias con paradas se solaparon"
+        );
+
+        let barrera = Arc::new(std::sync::Barrier::new(2));
+        std::thread::scope(|alcance| {
+            for _ in 0..2 {
+                let barrera = Arc::clone(&barrera);
+                alcance.spawn(move || {
+                    super::con_candado_si_hay_paradas(&[], || {
+                        barrera.wait();
+                    });
+                });
+            }
+        });
+    }
+
+    /// Una tarea que ya no está no puede ejecutarse con una lista vacía: la
+    /// lectura falla y la fila se cierra sin copiar.
+    #[test]
+    fn una_tarea_ausente_cierra_la_fila_sin_copiar() {
+        let aparato = Aparato::nuevo(&[]);
+        let fila = aparato.fila_pendiente();
+        let mut sin_tarea = fila.clone();
+        sin_tarea.job_id = Uuid::new_v4();
+        let control = ControlFalso::nuevo();
+
+        ejecutar_con(
+            &aparato.contexto,
+            &sin_tarea,
+            Uuid::new_v4(),
+            || Ok(&control),
+            |_contexto, _fila, _en_vivo, _repository_id| panic!("sin tarea no se puede copiar"),
+        );
+
+        let final_de_la_fila = aparato.fila_final(&fila.id);
+        assert_eq!(final_de_la_fila.status, Estado::Failed);
+        assert!(
+            final_de_la_fila
+                .error_message
+                .as_deref()
+                .is_some_and(|motivo| motivo.contains("tarea"))
+        );
+    }
+
+    /// Un catálogo que no contesta no puede interpretarse como «no está en marcha»:
+    /// la copia falla antes de tocar nada.
+    #[test]
+    fn un_fallo_al_reconsultar_el_estado_cierra_la_fila_sin_copiar() {
+        let aparato = Aparato::nuevo(&[]);
+        let fila = aparato.fila_pendiente_con(&["gitea"], None);
+        let control = ControlFalso::nuevo().con_fallo_al_consultar("gitea");
+
+        ejecutar_con(
+            &aparato.contexto,
+            &fila,
+            Uuid::new_v4(),
+            || Ok(&control),
+            |_contexto, _fila, _en_vivo, _repository_id| panic!("sin estado no se puede copiar"),
+        );
+
+        let final_de_la_fila = aparato.fila_final(&fila.id);
+        assert_eq!(final_de_la_fila.status, Estado::Failed);
+        assert!(
+            final_de_la_fila
+                .error_message
+                .as_deref()
+                .is_some_and(|motivo| motivo.contains("estado de `gitea`"))
+        );
+        assert!(control.detenidos.borrow().is_empty());
     }
 }
 

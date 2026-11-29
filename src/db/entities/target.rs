@@ -785,6 +785,7 @@ mod tests {
                     keep_monthly: 12,
                     enabled: true,
                     name: nombre_de_tarea_de_prueba(),
+                    stop_containers: Vec::new(),
                 })
                 .await
                 .expect("el alta de la tarea no puede fallar");

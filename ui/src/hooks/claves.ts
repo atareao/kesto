@@ -13,6 +13,7 @@ export const claves = {
   repositorios: ['repositorios'] as const,
   targets: ['targets'] as const,
   tareas: ['tareas'] as const,
+  contenedores: ['contenedores'] as const,
   ejecuciones: (filtros: FiltrosDeEjecuciones = {}) => ['ejecuciones', filtros] as const,
   snapshots: (repositoryId: string, filtros: FiltrosDeSnapshots = {}) =>
     ['snapshots', repositoryId, filtros] as const,

@@ -1,7 +1,7 @@
 //! Contrato del canal entre la API y el daemon de contenedores.
 //!
 //! La API no tiene el socket del daemon: lo único que conoce es este socket IPC y
-//! las siete operaciones de [`SolicitudMotor`], que es una lista blanca cerrada.
+//! las ocho operaciones de [`SolicitudMotor`], que es una lista blanca cerrada.
 //! Todo lo demás —el cliente HTTP del daemon, sus credenciales y su versión de
 //! API— vive en el proceso `kesto-motor`.
 
@@ -57,9 +57,14 @@ pub enum CanalIpc {
     Error,
 }
 
+/// Predicado para omitir el flag de tarea cuando es `false` en el cable.
+fn es_falso(valor: &bool) -> bool {
+    !*valor
+}
+
 /// Operaciones que la API puede pedir al motor.
 ///
-/// Siete y solo siete: cualquier otra operación sobre el daemon queda fuera del
+/// Ocho y solo ocho: cualquier otra operación sobre el daemon queda fuera del
 /// alcance del proceso de la API, aunque el motor sea capaz de hacerla.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum SolicitudMotor {
@@ -83,7 +88,16 @@ pub enum SolicitudMotor {
     DetenerContenedor {
         /// Nombre del contenedor.
         nombre: String,
+        /// Contenedor target de la copia, que el motor nunca detiene.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        /// La lista viene de una tarea: basta para autorizar la parada, sin depender
+        /// de la variable global, que solo siembra el valor inicial.
+        #[serde(default, skip_serializing_if = "es_falso")]
+        por_tarea: bool,
     },
+    /// Devuelve el catálogo de contenedores, incluidos los detenidos.
+    ListarContenedores,
     /// Comprueba la etiqueta de fuente y crea un `exec`.
     CrearExec {
         /// Contenedor en el que se ejecuta la orden.
@@ -108,11 +122,30 @@ pub enum SolicitudMotor {
     },
 }
 
+/// Un contenedor del catálogo que el motor entrega a la API.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContenedorIpc {
+    /// Nombre legible del contenedor.
+    pub nombre: String,
+    /// Estado informado por el daemon: `running`, `exited`, etc.
+    pub estado: String,
+    /// Etiquetas del contenedor, tal como las publica el daemon.
+    pub etiquetas: Vec<(String, String)>,
+}
+
+/// Contenedores de la propia infraestructura: nunca se paran por una copia.
+pub const INFRAESTRUCTURA: [&str; 3] = ["kesto", "kesto-motor", "kesto-ipc-init"];
+
 /// Respuesta del motor a una solicitud, o evento del `exec` en curso.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum RespuestaMotor {
     /// La operación sin resultado terminó bien.
     Aceptado,
+    /// El catálogo de contenedores del daemon.
+    Catalogo {
+        /// Contenedores en marcha y detenidos.
+        contenedores: Vec<ContenedorIpc>,
+    },
     /// Un `exec` acaba de crearse.
     ExecCreado {
         /// Identificador con el que se arrancará.
@@ -370,6 +403,74 @@ mod pruebas {
         assert!(
             motivo.contains("conexión rechazada"),
             "se perdió la causa: {motivo}"
+        );
+    }
+
+    /// La nueva orden del catálogo cruza el framing como las demás, sin argumentos.
+    #[tokio::test]
+    async fn listar_contenedores_cruza_el_framing_y_lleva_catalogo() {
+        let (mut escritor, mut lector) = tokio::io::duplex(1024);
+        let solicitud: serde_json::Value = serde_json::json!("ListarContenedores");
+        let cuerpo = serde_json::to_vec(&solicitud).expect("la orden se serializa");
+        super::escribir(&mut escritor, &cuerpo)
+            .await
+            .expect("la orden se escribe");
+
+        let recibido = super::leer(&mut lector).await.expect("la orden se lee");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&recibido).expect("cuerpo legible"),
+            solicitud,
+            "la orden no llegó tal cual por el canal"
+        );
+
+        let catalogo: serde_json::Value = serde_json::json!({
+            "Catalogo": {
+                "contenedores": [
+                    {"nombre": "gitea", "estado": "running", "etiquetas": []},
+                    {"nombre": "gitea-db", "estado": "exited", "etiquetas": []}
+                ]
+            }
+        });
+        let cuerpo = serde_json::to_vec(&catalogo).expect("la respuesta se serializa");
+        super::escribir(&mut lector, &cuerpo)
+            .await
+            .expect("la respuesta se escribe");
+        let recibido = super::leer(&mut escritor)
+            .await
+            .expect("la respuesta se lee");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&recibido).expect("cuerpo legible"),
+            catalogo,
+            "el catálogo no volvió íntegro por el canal"
+        );
+    }
+
+    /// La lista blanca sigue cerrada: la orden nueva entra y una inventada no.
+    #[test]
+    fn la_lista_blanca_admite_ocho_ordenes_y_rechaza_la_novena() {
+        let permitidas = [
+            "\"Comprobar\"",
+            "{\"CrearContenedor\":{\"nombre\":\"c\",\"imagen\":\"i\",\"etiquetas\":[]}}",
+            "{\"IniciarContenedor\":{\"nombre\":\"c\"}}",
+            "{\"DetenerContenedor\":{\"nombre\":\"c\"}}",
+            "{\"CrearExec\":{\"contenedor\":\"c\",\"orden\":{\"cmd\":[],\"env\":[]},\"con_entrada\":false}}",
+            "{\"InspeccionarExec\":{\"id\":\"e\"}}",
+            "{\"IniciarExec\":{\"id\":\"e\",\"entrada\":null}}",
+            "\"ListarContenedores\"",
+        ];
+        for texto in permitidas {
+            let descodificado: Result<super::SolicitudMotor, _> = serde_json::from_str(texto);
+            assert!(
+                descodificado.is_ok(),
+                "una orden de la lista blanca fue rechazada: {texto}"
+            );
+        }
+
+        let intrusa: Result<super::SolicitudMotor, _> =
+            serde_json::from_str("\"BorrarContenedores\"");
+        assert!(
+            intrusa.is_err(),
+            "una orden fuera de la lista blanca fue aceptada"
         );
     }
 }

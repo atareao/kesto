@@ -352,7 +352,7 @@ fn la_api_no_lee_docker_host() {
 }
 
 #[test]
-fn la_lista_blanca_ipc_tiene_exactamente_siete_operaciones() {
+fn la_lista_blanca_ipc_tiene_exactamente_ocho_operaciones() {
     let esperadas = BTreeSet::from([
         "Comprobar".to_owned(),
         "CrearContenedor".to_owned(),
@@ -361,6 +361,7 @@ fn la_lista_blanca_ipc_tiene_exactamente_siete_operaciones() {
         "CrearExec".to_owned(),
         "InspeccionarExec".to_owned(),
         "IniciarExec".to_owned(),
+        "ListarContenedores".to_owned(),
     ]);
 
     let mut cuerpo_encontrado = None;
@@ -378,7 +379,7 @@ fn la_lista_blanca_ipc_tiene_exactamente_siete_operaciones() {
     assert_eq!(
         variantes_de_primer_nivel(&cuerpo),
         esperadas,
-        "SEC-06 la lista blanca IPC no contiene exactamente las siete operaciones permitidas"
+        "SEC-06 la lista blanca IPC no contiene exactamente las ocho operaciones permitidas"
     );
 }
 
@@ -482,7 +483,7 @@ fn el_debug_de_la_orden_ipc_redacta_las_credenciales_del_entorno() {
 }
 
 #[tokio::test]
-async fn las_siete_operaciones_de_la_lista_blanca_cruzan_el_canal_y_las_demas_no() {
+async fn las_ocho_operaciones_de_la_lista_blanca_cruzan_el_canal_y_las_demas_no() {
     let cuerpo = br#"[
         "Comprobar",
         {"CrearContenedor":{"nombre":"c","imagen":"i","etiquetas":[]}},
@@ -490,16 +491,19 @@ async fn las_siete_operaciones_de_la_lista_blanca_cruzan_el_canal_y_las_demas_no
         {"DetenerContenedor":{"nombre":"c"}},
         {"CrearExec":{"contenedor":"c","orden":{"cmd":["sh"],"env":[]},"con_entrada":false}},
         {"InspeccionarExec":{"id":"e"}},
-        {"IniciarExec":{"id":"e","entrada":null}}
+        {"IniciarExec":{"id":"e","entrada":null}},
+        "ListarContenedores"
     ]"#;
     let solicitudes: Vec<ipc_contrato::SolicitudMotor> =
-        serde_json::from_slice(cuerpo).expect("las siete operaciones son del contrato");
-    assert_eq!(solicitudes.len(), 7);
+        serde_json::from_slice(cuerpo).expect("las ocho operaciones son del contrato");
+    assert_eq!(solicitudes.len(), 8);
 
     // La serialización de `DetenerContenedor` es bidireccional: el cliente IPC construye la
     // solicitud en memoria y el motor la recibe como JSON con el mismo nombre.
     let detener = ipc_contrato::SolicitudMotor::DetenerContenedor {
         nombre: "web-1".to_owned(),
+        target: None,
+        por_tarea: false,
     };
     let bytes = serde_json::to_vec(&detener).expect("serializa DetenerContenedor");
     let vuelta: ipc_contrato::SolicitudMotor =
@@ -513,7 +517,7 @@ async fn las_siete_operaciones_de_la_lista_blanca_cruzan_el_canal_y_las_demas_no
     let servidor = tokio::spawn(async move {
         let (mut canal, _) = escucha.accept().await.expect("acepta al cliente");
         let mut recibidas = 0;
-        while recibidas < 7 {
+        while recibidas < 8 {
             let cuerpo = ipc_contrato::leer(&mut canal)
                 .await
                 .expect("lee la solicitud");
@@ -534,7 +538,7 @@ async fn las_siete_operaciones_de_la_lista_blanca_cruzan_el_canal_y_las_demas_no
             .await
             .expect("escribe la solicitud");
     }
-    assert_eq!(servidor.await.expect("el servidor no panica"), 7);
+    assert_eq!(servidor.await.expect("el servidor no panica"), 8);
 
     assert!(
         serde_json::from_slice::<ipc_contrato::SolicitudMotor>(br#"{"BorrarContenedor":{}}"#)

@@ -120,6 +120,7 @@ describe('pantalla de Tareas', () => {
       }
       if (ruta === '/api/v1/targets') return { status: 200, data: TARGETS }
       if (ruta === '/api/v1/repositories') return { status: 200, data: REPOSITORIOS }
+      if (ruta === '/api/v1/containers') return { status: 200, data: [] }
       throw new Error(`ruta inesperada: ${method} ${ruta}`)
     })
 
