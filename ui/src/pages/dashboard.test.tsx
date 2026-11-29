@@ -94,10 +94,12 @@ const LISTADOS_PAGINADOS = new Set([
   '/api/v1/targets',
 ])
 
-const manejadorPaginado: ManejadorDeFetch = (llamada: LlamadaDePrueba): RespuestaSimulada => {
+const manejadorPaginado: ManejadorDeFetch = async (
+  llamada: LlamadaDePrueba,
+): Promise<RespuestaSimulada> => {
   if (!LISTADOS_PAGINADOS.has(llamada.ruta)) return manejadorBase(llamada)
 
-  const base = manejadorBase(llamada)
+  const base = await manejadorBase(llamada)
   const items = Array.isArray(base.data) ? base.data : []
   return {
     status: base.status,
