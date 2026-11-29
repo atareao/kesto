@@ -46,7 +46,10 @@ function manejadorCon(sobre: Partial<Record<string, ManejadorDeFetch>> = {}): Ma
     if (especifico !== undefined) return especifico(llamada)
 
     if (llamada.ruta === '/api/v1/health') {
-      return { status: 200, data: { version: '0.4.1', auth_mode: 'disabled' } }
+      return { status: 200, data: { version: '0.4.1' } }
+    }
+    if (llamada.ruta === '/api/v1/auth/session') {
+      return { status: 404, message: 'ruta no encontrada' }
     }
     if (llamada.ruta === '/api/v1/targets' && llamada.method === 'GET') {
       return { status: 200, data: [TARGET_MARIADB] }
@@ -76,6 +79,23 @@ describe('pantalla de Ajustes', () => {
 
     expect(await screen.findByText('0.4.1')).toBeInTheDocument()
     expect(screen.getByText(/desactivada/i)).toBeInTheDocument()
+    unmount()
+  })
+
+  it('muestra el error cuando /auth/session responde 500', async () => {
+    instalarFetchFalso(
+      manejadorCon({
+        'GET /api/v1/auth/session': () => ({ status: 500, message: 'falló el servidor' }),
+      }),
+    )
+
+    const { unmount } = montar()
+
+    expect(
+      await screen.findByText(/no se pudo consultar el modo de autenticación/i),
+    ).toBeInTheDocument()
+    expect(screen.getByText('falló el servidor')).toBeInTheDocument()
+    expect(screen.queryByText('Cargando…')).not.toBeInTheDocument()
     unmount()
   })
 

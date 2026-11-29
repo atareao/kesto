@@ -50,7 +50,7 @@ function enrutar(manejador: (url: string) => Response | undefined) {
   fetchFalso.mockImplementation(async (entrada) => {
     const url = String(entrada)
     if (url.endsWith('/health')) {
-      return respuestaFalsa(200, { version: '0.1.0', auth_mode: 'oidc' })
+      return respuestaFalsa(200, {})
     }
     const respuesta = manejador(url)
     if (respuesta === undefined) throw new Error(`ruta inesperada: ${url}`)
@@ -68,23 +68,27 @@ afterEach(() => {
 })
 
 describe('useSesion', () => {
-  it('lee el modo de autenticación de /health', async () => {
-    fetchFalso.mockResolvedValue(respuestaFalsa(200, { version: '0.1.0', auth_mode: 'disabled' }))
+  it('consulta /auth/session aunque /health no traiga auth_mode', async () => {
+    enrutar(() => respuestaFalsa(401, null))
+
+    montar(<Sonda />)
+
+    await waitFor(() => expect(screen.getByTestId('sin-sesion')).toHaveTextContent('true'))
+    expect(screen.getByTestId('modo')).toHaveTextContent('oidc')
+    expect(screen.getByTestId('cargando')).toHaveTextContent('false')
+    expect(rutasLlamadas()).toEqual(['/api/v1/auth/session'])
+  })
+
+  it('un 404 de /auth/session es modo disabled y no exige inicio de sesión', async () => {
+    enrutar(() => respuestaFalsa(404, null))
 
     montar(<Sonda />)
 
     await waitFor(() => expect(screen.getByTestId('modo')).toHaveTextContent('disabled'))
-  })
-
-  it('en modo disabled no llama a ninguna ruta de /auth', async () => {
-    fetchFalso.mockResolvedValue(respuestaFalsa(200, { version: '0.1.0', auth_mode: 'disabled' }))
-
-    montar(<Sonda />)
-
-    await waitFor(() => expect(screen.getByTestId('cargando')).toHaveTextContent('false'))
-    expect(rutasLlamadas()).toEqual(['/api/v1/health'])
+    expect(rutasLlamadas()).toEqual(['/api/v1/auth/session'])
     expect(screen.getByTestId('sub')).toHaveTextContent('—')
     expect(screen.getByTestId('sin-sesion')).toHaveTextContent('false')
+    expect(screen.getByTestId('cargando')).toHaveTextContent('false')
   })
 
   it('en modo oidc pide la sesión y la publica', async () => {

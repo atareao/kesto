@@ -20,9 +20,9 @@ import { Layout } from './Layout'
  * El `App` de antd envuelve el árbol porque el cierre de sesión avisa de sus
  * fallos con `App.useApp().message`, que solo existe bajo ese proveedor.
  *
- * `/health`, `/auth/session` y `/auth/logout` se doblan: por defecto el modo es
- * `disabled` —el de desarrollo—, que es el que mantiene la barra visible para
- * las pruebas de plegado, tema y marca.
+ * `/health` sin metadatos, `/auth/session` y `/auth/logout` se doblan: por
+ * defecto el modo es `disabled` —el de desarrollo—, que contesta `404` a la
+ * sesión y mantiene la barra visible para las pruebas de plegado, tema y marca.
  */
 type ModoDePrueba = 'disabled' | 'oidc'
 type EstadoDeSesion = 'con' | 'sin' | 'pendiente'
@@ -39,9 +39,10 @@ function montarLayout({
 } = {}) {
   const fetch = instalarFetchFalso(({ ruta }) => {
     if (ruta === '/api/v1/health') {
-      return { status: 200, data: { version: '0.1.0', auth_mode: modo } }
+      return { status: 200, data: {} }
     }
     if (ruta === '/api/v1/auth/session') {
+      if (modo === 'disabled') return { status: 404, message: 'ruta no encontrada' }
       if (sesion === 'pendiente') return new Promise<never>(() => {})
       if (sesion === 'con') return { status: 200, data: SESION }
       return { status: 401, message: 'no hay sesión' }
