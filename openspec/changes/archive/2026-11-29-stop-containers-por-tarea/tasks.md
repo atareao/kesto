@@ -30,5 +30,5 @@
 ## 6. Integración, documentación y cierre
 
 - [x] 6.1 REFACTOR: ejecutar `just check` y `just ui-check`, corregir avisos de clippy/ESLint y verificar ambos comandos en verde
-- [ ] 6.2 Verificar E2E en co1: seleccionar `gitea` en la tarea `gitea-db`, dispararla y comprobar en SQLite `success` con `snapshot_id`, `gitea` parado durante el volcado y reiniciado después
-- [ ] 6.3 Escribir `docs/FEATURE-060-stop-containers-por-tarea.md`, abrir PR a `development` con commits gitmoji, renombrar el plan a `plans/PLAN-060-COMPLETED.md` y actualizar `HANDOFF.md`, verificando que el PR y la documentación existen
+- [x] 6.2 Verificar E2E en co1: seleccionar `gitea` en la tarea `gitea-db`, dispararla y comprobar en SQLite `success` con `snapshot_id`, `gitea` parado durante el volcado y reiniciado después
+- [x] 6.3 Escribir `docs/FEATURE-060-stop-containers-por-tarea.md`, abrir PR a `development` con commits gitmoji, renombrar el plan a `plans/PLAN-060-COMPLETED.md` y actualizar `HANDOFF.md`, verificando que el PR y la documentación existen
