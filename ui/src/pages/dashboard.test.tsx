@@ -4,7 +4,7 @@ import { EventSourceFalso, eventoDePrueba, instalarEventSourceFalso } from '../.
 import { ProveedorDeEventos } from '../services/events'
 import { NOMBRE_DEL_EVENTO } from '../services/useEventStream'
 import { instalarFetchFalso } from '../../tests/fetchDePrueba'
-import type { ManejadorDeFetch } from '../../tests/fetchDePrueba'
+import type { LlamadaDePrueba, ManejadorDeFetch, RespuestaSimulada } from '../../tests/fetchDePrueba'
 import type { Repository } from '../services/api/types'
 import { ejecucion, repositorio, snapshot, tarea, target } from '../../tests/fixtures'
 import Dashboard from './dashboard'
@@ -84,6 +84,27 @@ const manejadorBase: ManejadorDeFetch = ({ ruta, url }) => {
   throw new Error(`ruta inesperada: ${ruta}`)
 }
 
+/**
+ * Las tres respuestas paginadas que SEC-19 pone en producción. Los listados
+ * siguen siendo los de `manejadorBase`; solo cambia la envoltura del `data`.
+ */
+const LISTADOS_PAGINADOS = new Set([
+  '/api/v1/jobs',
+  '/api/v1/repositories',
+  '/api/v1/targets',
+])
+
+const manejadorPaginado: ManejadorDeFetch = (llamada: LlamadaDePrueba): RespuestaSimulada => {
+  if (!LISTADOS_PAGINADOS.has(llamada.ruta)) return manejadorBase(llamada)
+
+  const base = manejadorBase(llamada)
+  const items = Array.isArray(base.data) ? base.data : []
+  return {
+    status: base.status,
+    data: { items, total: items.length, limit: 50, offset: 0, next_page: null },
+  }
+}
+
 /** El mismo panel, pero con el listado de repositorios que pida la prueba. */
 function manejadorConRepositorios(delPanel: Repository[]): ManejadorDeFetch {
   return (llamada) => {
@@ -102,6 +123,42 @@ afterEach(() => {
 })
 
 describe('Dashboard', () => {
+  it('sigue pintando el panel con las tres respuestas paginadas de SEC-19', async () => {
+    instalarFetchFalso(manejadorPaginado)
+
+    const errores: string[] = []
+    const alError = (evento: ErrorEvent) => errores.push(evento.message)
+    const alRechazo = (evento: Event) =>
+      errores.push(String((evento as PromiseRejectionEvent).reason))
+    window.addEventListener('error', alError)
+    window.addEventListener('unhandledrejection', alRechazo)
+    // React informa de los errores de render por `console.error`: en el navegador
+    // son los que acaban desmontando el árbol. Los silenciamos para que el test
+    // falle por su aserción y no por el ruido del doble.
+    const consola = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    try {
+      montar()
+
+      expect(
+        await screen.findByRole('heading', { name: 'Dashboard', level: 1 }),
+      ).toBeInTheDocument()
+      expect(await screen.findByRole('table', { name: 'Tareas activas' })).toBeInTheDocument()
+      expect(await screen.findByText('copia web')).toBeInTheDocument()
+      expect(document.body.textContent?.trim()).not.toBe('')
+      expect(errores).toEqual([])
+      expect(
+        consola.mock.calls.filter(([mensaje]) =>
+          String(mensaje).includes('filter is not a function'),
+        ),
+      ).toEqual([])
+    } finally {
+      window.removeEventListener('error', alError)
+      window.removeEventListener('unhandledrejection', alRechazo)
+      consola.mockRestore()
+    }
+  })
+
   it('resume repositorios, tareas activas y espacio mínimo, y pinta el avance en vivo', async () => {
     const { unmount } = montar()
 
