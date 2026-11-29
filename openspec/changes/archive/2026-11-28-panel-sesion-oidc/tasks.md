@@ -24,6 +24,6 @@
 
 - [x] Crear `docs/FEATURE-<NNN>-panel-sesion-oidc.md` con qué es, ficheros implicados, cómo funciona, decisiones y follow-ups.
 - [x] Crear PR a `development` desde `feature/panel-sesion-oidc` con conventional commit + gitmoji, y pasar `just check` / `just check-all` en CI.
-- [ ] Desplegar y verificar el flujo en `co1`: tras el callback OIDC el panel muestra la sesión activa.
-- [ ] Archivar el change con `openspec archive 2026-11-28-panel-sesion-oidc`.
-- [ ] Renombrar el plan a `plans/PLAN-<NNN>-COMPLETED.md` con `git mv`.
+- [x] Desplegar y verificar el flujo en `co1`: tras el callback OIDC el panel muestra la sesión activa.
+- [x] Archivar el change con `openspec archive 2026-11-28-panel-sesion-oidc`.
+- [x] Renombrar el plan a `plans/PLAN-<NNN>-COMPLETED.md` con `git mv`.

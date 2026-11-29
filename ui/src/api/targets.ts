@@ -1,9 +1,13 @@
 import { peticion } from '../services/api/client'
+import { listaDe } from '../services/api/envelope'
 import type { AltaTarget, Target } from '../services/api/types'
 
-/** `GET /api/v1/targets`: todos los orígenes de copia, sin secretos. */
-export function listarTargets(signal?: AbortSignal): Promise<Target[]> {
-  return peticion<Target[]>('/targets', { signal })
+/**
+ * `GET /api/v1/targets`: todos los orígenes de copia, sin secretos. La API
+ * publica una envoltura paginada; el panel recibe el array de sus `items`.
+ */
+export async function listarTargets(signal?: AbortSignal): Promise<Target[]> {
+  return listaDe<Target>(await peticion<unknown>('/targets', { signal }), 'targets')
 }
 
 /** `POST /api/v1/targets` → `201` con el target creado. */

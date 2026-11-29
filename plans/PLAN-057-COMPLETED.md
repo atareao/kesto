@@ -49,7 +49,7 @@ Corregir que, tras un callback OIDC correcto, el panel siga mostrando la portada
 - [x] 4. Verificar que los tests de `src/api/health.rs` siguen exigiendo `data: {}` y que no se tocó el backend (`just check`).
 - [x] 5. Escribir `docs/FEATURE-057-panel-sesion-oidc.md` con qué es, ficheros, funcionamiento y decisión de no restaurar `auth_mode`.
 - [x] 6. Commits con gitmoji (`✅ test` y `🐛 fix(panel)`), push y PR a `development`; checks completos (`just check-all` y `just ui-check`).
-- [ ] 7. Tras el merge, preparar release y verificar en `co1` que tras el callback aparece `GET /api/v1/auth/session` y la UI entra; archivar el change y renombrar este plan a `plans/PLAN-057-COMPLETED.md`.
+- [x] 7. Tras el merge, preparar release y verificar en `co1` que tras el callback aparece `GET /api/v1/auth/session` y la UI entra; archivar el change y renombrar este plan a `plans/PLAN-057-COMPLETED.md`.
 
 ## Criterios de aceptación
 

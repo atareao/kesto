@@ -53,6 +53,32 @@ export class ErrorDeProtocolo extends Error {
   }
 }
 
+/**
+ * Normaliza el `data` de un listado de la API a un array.
+ *
+ * SEC-19 envolvió `GET /jobs`, `/repositories` y `/targets` en
+ * `{items, total, limit, offset, next_page}`, pero el panel sigue consumiendo
+ * colecciones: es aquí donde las dos formas se reconcilian. Un array plano
+ * (formato anterior) se devuelve tal cual; una envoltura paginada se reduce a
+ * sus `items`. Cualquier otra forma es un error de protocolo **con nombre**:
+ * devolver `[]` disfrazaría una respuesta incomprehensible como «no hay datos»
+ * y dejaría la pantalla en blanco sin explicación.
+ *
+ * Se llama siempre después de `desenvolver`, así que el HTTP ya se verificó:
+ * el `status` del error es el de una respuesta atendida (200).
+ *
+ * @throws {ErrorDeProtocolo} si `data` no es un array ni trae `items` como array.
+ */
+export function listaDe<T>(data: unknown, nombre: string): T[] {
+  if (Array.isArray(data)) return data as T[]
+  if (esObjeto(data) && Array.isArray(data.items)) return data.items as T[]
+
+  throw new ErrorDeProtocolo(
+    200,
+    `el listado de ${nombre} no tiene la forma esperada: se esperaba un array o una envoltura paginada con \`items\` como array`,
+  )
+}
+
 /** Código con el que la API dice «no hay sesión». */
 export const SIN_SESION = 401
 

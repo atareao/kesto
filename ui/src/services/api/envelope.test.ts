@@ -1,4 +1,4 @@
-import { ErrorDeApi, ErrorDeProtocolo, esErrorDeSesion, desenvolver } from './envelope'
+import { ErrorDeApi, ErrorDeProtocolo, esErrorDeSesion, desenvolver, listaDe } from './envelope'
 
 /** Ejecuta `accion` y devuelve lo que lance; falla si no lanza nada. */
 function capturar(accion: () => unknown): unknown {
@@ -88,6 +88,37 @@ describe('desenvolver', () => {
     )
 
     expect(error).toBeInstanceOf(ErrorDeProtocolo)
+  })
+})
+
+describe('listaDe', () => {
+  it('acepta un array plano (formato anterior a SEC-19)', () => {
+    expect(listaDe<number>([1, 2, 3], 'tareas')).toEqual([1, 2, 3])
+  })
+
+  it('acepta la envoltura paginada de SEC-19 y devuelve sus `items`', () => {
+    const paginado = {
+      items: [{ id: 'j1' }],
+      total: 1,
+      limit: 50,
+      offset: 0,
+      next_page: null,
+    }
+
+    expect(listaDe<{ id: string }>(paginado, 'tareas')).toEqual([{ id: 'j1' }])
+  })
+
+  it('acepta una envoltura paginada vacía', () => {
+    const paginado = { items: [], total: 0, limit: 50, offset: 0, next_page: null }
+
+    expect(listaDe(paginado, 'repositorios')).toEqual([])
+  })
+
+  it('lanza un error de protocolo que nombra el listado si la forma es inválida', () => {
+    const error = capturar(() => listaDe({ items: 'no es un array' }, 'targets'))
+
+    expect(error).toBeInstanceOf(ErrorDeProtocolo)
+    expect((error as ErrorDeProtocolo).message).toContain('targets')
   })
 })
 
