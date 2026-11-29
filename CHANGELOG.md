@@ -1,4 +1,25 @@
 # Changelog
+## [0.19.2] - 2026-11-29
+
+### Bug Fixes
+
+- *(panel)* Normalizar los listados paginados de la API
+- *(panel)* Mostrar el mensaje de protocolo en la UI
+
+### Documentation
+
+- Archivar fix de sesión OIDC y cerrar plan
+- Documentar la corrección de listados paginados del panel
+- *(api)* Describir el listado de jobs como paginado
+- Plan y change de panel-listados-paginados (#222)
+- Marcar verificaciones del fix de listados paginados
+- Archivar fix de listados paginados y cerrar plan
+
+### Testing
+
+- *(panel)* Reproducir panel en blanco con listados paginados
+- *(panel)* Tipar el doble paginado asíncrono
+- *(panel)* Cubrir aviso de protocolo y listados paginados
 ## [0.19.1] - 2026-11-29
 
 ### Bug Fixes
@@ -9,6 +30,10 @@
 
 - Cerrar SDD del fix de sesión OIDC del panel
 - Marcar checks del fix de sesión OIDC
+
+### Miscellaneous Tasks
+
+- Release v0.19.1
 
 ### Testing
 
