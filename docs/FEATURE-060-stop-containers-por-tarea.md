@@ -36,4 +36,4 @@ Tras merge a `development` y release, en co1: `docker compose pull kesto && dock
 - Concurrencia resuelta con candado global en esta versión; el bloqueo por contenedor queda como mejora futura si hiciera falta paralelismo.
 - No se ofrecen contenedores parados ni se arrancan contenedores que el operador apagó después de configurar la tarea.
 - Se corrigió la spec `motor-ipc`, que decía «seis variantes» cuando la implementación ya tenía siete.
-- Verificación: 927 tests Rust y 367 tests UI en verde; `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, `npx tsc --noEmit` y `pnpm run lint` limpios. Auditorías Rust y React APPROVE. Pendiente: E2E en co1 tras el despliegue.
+- Verificación: 927 tests Rust y 367 tests UI en verde; `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, `npx tsc --noEmit` y `pnpm run lint` limpios. Auditorías Rust y React APPROVE. E2E en co1 verificada el 2026-11-29: tarea gitea-db con stop_containers=["gitea"], ejecución success con snapshot_id (94.542.890 bytes), gitea reiniciado al terminar y gitea-db-1 nunca parado. Release v0.20.0 desplegada; PRs #227, #228 y #229 mergeados.
