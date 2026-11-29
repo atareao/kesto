@@ -107,6 +107,25 @@ const manejadorPaginado: ManejadorDeFetch = async (
   }
 }
 
+/**
+ * `/jobs` con la forma inválida del escenario «forma inesperada» del spec.
+ * La envoltura sigue siendo HTTP 200: el fallo está en el `data`, no en el código.
+ */
+const manejadorConJobsInvalidos: ManejadorDeFetch = (llamada) => {
+  if (llamada.ruta === '/api/v1/jobs') {
+    return {
+      status: 200,
+      data: { items: 'no es un array', total: 0, limit: 50, offset: 0, next_page: null },
+    }
+  }
+  return manejadorPaginado(llamada)
+}
+
+/** Texto visible: jsdom no implementa `innerText`, así que cae a `textContent`. */
+function textoVisible(): string {
+  return document.body.innerText ?? document.body.textContent ?? ''
+}
+
 /** El mismo panel, pero con el listado de repositorios que pida la prueba. */
 function manejadorConRepositorios(delPanel: Repository[]): ManejadorDeFetch {
   return (llamada) => {
@@ -145,9 +164,15 @@ describe('Dashboard', () => {
       expect(
         await screen.findByRole('heading', { name: 'Dashboard', level: 1 }),
       ).toBeInTheDocument()
-      expect(await screen.findByRole('table', { name: 'Tareas activas' })).toBeInTheDocument()
-      expect(await screen.findByText('copia web')).toBeInTheDocument()
-      expect(document.body.textContent?.trim()).not.toBe('')
+      const tablaDeRepositorios = await screen.findByRole('table', {
+        name: 'Salud de los repositorios',
+      })
+      expect(within(tablaDeRepositorios).getByText('s3-uno')).toBeInTheDocument()
+      expect(within(tablaDeRepositorios).getByText('s3-dos')).toBeInTheDocument()
+      const tablaDeTareas = await screen.findByRole('table', { name: 'Tareas activas' })
+      expect(within(tablaDeTareas).getByText('copia web')).toBeInTheDocument()
+      expect(within(tablaDeTareas).getByText('copia base')).toBeInTheDocument()
+      expect(textoVisible().trim()).not.toBe('')
       expect(errores).toEqual([])
       expect(
         consola.mock.calls.filter(([mensaje]) =>
@@ -159,6 +184,19 @@ describe('Dashboard', () => {
       window.removeEventListener('unhandledrejection', alRechazo)
       consola.mockRestore()
     }
+  })
+
+  it('muestra el nombre del listado cuando /jobs llega con una forma inesperada', async () => {
+    instalarFetchFalso(manejadorConJobsInvalidos)
+
+    montar()
+
+    expect(
+      await screen.findByRole('heading', { name: 'Dashboard', level: 1 }),
+    ).toBeInTheDocument()
+    expect(await screen.findByText(/el listado de tareas/)).toBeInTheDocument()
+    expect(screen.getByText('No se pudieron cargar las tareas')).toBeInTheDocument()
+    expect(textoVisible().trim()).not.toBe('')
   })
 
   it('resume repositorios, tareas activas y espacio mínimo, y pinta el avance en vivo', async () => {
