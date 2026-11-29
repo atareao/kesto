@@ -49,6 +49,11 @@ pub struct Tarea {
     /// esquema declara. Nunca es `""`: el `CHECK` de la base rechaza un nombre en blanco, y el borde
     /// HTTP lo rechaza antes con un `400` que nombra el campo.
     pub name: String,
+    /// Contenedores que se paran antes de la copia y se reinician después.
+    ///
+    /// Nombres, no identificadores: es lo que el operador ve en el catálogo del motor y lo que
+    /// viaja por el IPC. La lista vacía es el estado normal.
+    pub stop_containers: Vec<String>,
 }
 
 /// Los datos de un alta. **Sin `id`**: lo genera la capa de acceso.
@@ -74,6 +79,8 @@ pub struct AltaDeTarea {
     /// y la edición comparten ese validador—, y la columna es `NOT NULL` con un `CHECK` de
     /// no-vacío, así que un `None` no tiene dónde escribirse. Aquí no se vuelve a mirar.
     pub name: String,
+    /// Contenedores a parar alrededor de la copia, validados en el borde HTTP.
+    pub stop_containers: Vec<String>,
 }
 
 /// La capa de acceso de `backup_jobs`.
@@ -95,7 +102,7 @@ pub struct Tareas {
 /// el orden es el que publica `PRAGMA table_info`: ponerla en otro sitio aquí haría que la consulta
 /// y el esquema se leyeran en dos órdenes distintos sin que nada lo delatara.
 const SQL_LEER: &str = "SELECT id, target_id, repository_id, cron_expression, keep_daily, keep_weekly, \
-     keep_monthly, enabled, created_at, name FROM backup_jobs WHERE id = ?1";
+     keep_monthly, enabled, created_at, name, stop_containers FROM backup_jobs WHERE id = ?1";
 
 /// Listado de todas las tareas.
 ///
@@ -103,17 +110,17 @@ const SQL_LEER: &str = "SELECT id, target_id, repository_id, cron_expression, ke
 /// el mismo segundo empatan —`CURRENT_TIMESTAMP` no tiene más resolución— y el orden
 /// entre dos llamadas seguidas dejaría de ser estable. El `id` es el desempate.
 const SQL_LISTAR: &str = "SELECT id, target_id, repository_id, cron_expression, keep_daily, keep_weekly, \
-     keep_monthly, enabled, created_at, name FROM backup_jobs ORDER BY created_at, id";
+     keep_monthly, enabled, created_at, name, stop_containers FROM backup_jobs ORDER BY created_at, id";
 
 /// Alta de una tarea, devolviendo la fila tal y como quedó.
 ///
 /// Si el `target_id` o el `repository_id` no existen, la clave foránea rechaza la fila:
 /// una tarea huérfana no llega a existir.
 const SQL_ALTA: &str = "INSERT INTO backup_jobs \
-     (id, target_id, repository_id, cron_expression, keep_daily, keep_weekly, keep_monthly, enabled, name) \
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+     (id, target_id, repository_id, cron_expression, keep_daily, keep_weekly, keep_monthly, enabled, name, stop_containers) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
      RETURNING id, target_id, repository_id, cron_expression, keep_daily, keep_weekly, keep_monthly, \
-     enabled, created_at, name";
+     enabled, created_at, name, stop_containers";
 
 /// Actualización de la fila entera.
 ///
@@ -123,7 +130,7 @@ const SQL_ALTA: &str = "INSERT INTO backup_jobs \
 /// dejaría una errata sin arreglo.
 const SQL_ACTUALIZAR: &str = "UPDATE backup_jobs SET target_id = ?1, repository_id = ?2, \
      cron_expression = ?3, keep_daily = ?4, keep_weekly = ?5, keep_monthly = ?6, enabled = ?7, \
-     name = ?8 WHERE id = ?9";
+     name = ?8, stop_containers = ?9 WHERE id = ?10";
 
 /// Los nombres de **varias** tareas, resueltos en **una sola** lectura.
 ///
@@ -190,6 +197,14 @@ impl Tareas {
             .bind(alta.keep_monthly)
             .bind(alta.enabled)
             .bind(&alta.name)
+            .bind(
+                serde_json::to_string(&alta.stop_containers).map_err(|causa| {
+                    DbError::Consulta {
+                        consulta: SQL_ALTA,
+                        causa: sqlx::Error::Encode(Box::new(causa)),
+                    }
+                })?,
+            )
             .fetch_one(&self.pool)
             .await
             .map_err(error_de_escritura(SQL_ALTA))?;
@@ -236,6 +251,14 @@ impl Tareas {
             .bind(tarea.keep_monthly)
             .bind(tarea.enabled)
             .bind(&tarea.name)
+            .bind(
+                serde_json::to_string(&tarea.stop_containers).map_err(|causa| {
+                    DbError::Consulta {
+                        consulta: SQL_ACTUALIZAR,
+                        causa: sqlx::Error::Encode(Box::new(causa)),
+                    }
+                })?,
+            )
             .bind(tarea.id.hyphenated().to_string())
             .execute(&self.pool)
             .await
@@ -406,6 +429,11 @@ fn desde_fila(fila: &SqliteRow) -> Result<Tarea, DbError> {
         enabled: columna(fila, "enabled")?,
         created_at: columna(fila, "created_at")?,
         name: columna(fila, "name")?,
+        stop_containers: serde_json::from_str(&columna::<String>(fila, "stop_containers")?)
+            .map_err(|causa| DbError::Consulta {
+                consulta: CONSULTA_MAPEO,
+                causa: sqlx::Error::Decode(Box::new(causa)),
+            })?,
     })
 }
 
@@ -481,6 +509,7 @@ mod tests {
             keep_monthly: 12,
             enabled: true,
             name: nombre_de_prueba(),
+            stop_containers: Vec::new(),
         }
     }
 
@@ -771,6 +800,7 @@ mod tests {
         let primera = tareas
             .alta(AltaDeTarea {
                 name: "copia nocturna".to_owned(),
+                stop_containers: Vec::new(),
                 ..alta_tarea(&target_id, &repository_id, "0 3 * * *")
             })
             .await
@@ -779,6 +809,7 @@ mod tests {
         let error = tareas
             .alta(AltaDeTarea {
                 name: "copia nocturna".to_owned(),
+                stop_containers: Vec::new(),
                 ..alta_tarea(&target_id, &repository_id, "0 4 * * *")
             })
             .await
@@ -793,6 +824,7 @@ mod tests {
         let mut segunda = tareas
             .alta(AltaDeTarea {
                 name: "copia diaria".to_owned(),
+                stop_containers: Vec::new(),
                 ..alta_tarea(&target_id, &repository_id, "0 5 * * *")
             })
             .await

@@ -44,6 +44,7 @@ export function tarea(campos: Partial<Job> & { id: string }): Job {
     keep_weekly: 4,
     keep_monthly: 6,
     enabled: true,
+    stop_containers: [],
     created_at: '2026-01-01T00:00:00Z',
     ...campos,
   }

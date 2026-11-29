@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use bollard::container::LogOutput;
 use bollard::container::{
-    Config as ContainerConfig, CreateContainerOptions, StartContainerOptions,
+    Config as ContainerConfig, CreateContainerOptions, ListContainersOptions, StartContainerOptions,
 };
 use bollard::exec::{CreateExecOptions, StartExecOptions, StartExecResults};
 use futures_util::StreamExt;
@@ -25,8 +25,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::Instant;
 
 use crate::ipc::{
-    CanalIpc, ClaseFallo, Error as ErrorIpc, RespuestaMotor, SolicitudMotor, escribir,
-    recibir_solicitud,
+    CanalIpc, ClaseFallo, ContenedorIpc, Error as ErrorIpc, RespuestaMotor, SolicitudMotor,
+    escribir, recibir_solicitud,
 };
 use crate::motor::config::AjustesMotor;
 
@@ -284,8 +284,25 @@ async fn atender_con_plazo(
                         let resultado = iniciar_contenedor(&docker, &nombre).await;
                         (responder(&mut escritura, &resultado).await, true)
                     }
-                    SolicitudMotor::DetenerContenedor { nombre } => {
-                        let resultado = if stop_permitidos.iter().any(|permitido| permitido == &nombre) {
+                    SolicitudMotor::DetenerContenedor {
+                        nombre,
+                        target,
+                        por_tarea,
+                    } => {
+                        let excluido = crate::ipc::INFRAESTRUCTURA
+                            .iter()
+                            .any(|infra| *infra == nombre)
+                            || target.as_deref() == Some(nombre.as_str());
+                        let resultado = if excluido {
+                            fallo(
+                                ClaseFallo::Protocolo,
+                                "el contenedor no se puede detener: es el target o la infraestructura",
+                                None,
+                            )
+                        } else if por_tarea
+                            || stop_permitidos.iter().any(|permitido| permitido == &nombre)
+                            || target.is_some()
+                        {
                             detener_contenedor(&docker, &nombre).await
                         } else {
                             fallo(
@@ -294,6 +311,10 @@ async fn atender_con_plazo(
                                 None,
                             )
                         };
+                        (responder(&mut escritura, &resultado).await, true)
+                    }
+                    SolicitudMotor::ListarContenedores => {
+                        let resultado = listar_contenedores(&docker).await;
                         (responder(&mut escritura, &resultado).await, true)
                     }
                     SolicitudMotor::CrearExec { contenedor, orden, con_entrada } => {
@@ -414,6 +435,37 @@ async fn iniciar_contenedor(docker: &bollard::Docker, nombre: &str) -> Respuesta
     {
         Ok(()) => RespuestaMotor::Aceptado,
         Err(causa) => fallo_de_docker(crate::docker::Error::del_contenedor(nombre, causa)),
+    }
+}
+
+/// Devuelve el catálogo completo del daemon —también los detenidos— al proceso de la API.
+async fn listar_contenedores(docker: &bollard::Docker) -> RespuestaMotor {
+    let opciones = ListContainersOptions::<String> {
+        all: true,
+        ..Default::default()
+    };
+    match docker.list_containers(Some(opciones)).await {
+        Ok(resumenes) => {
+            let contenedores = resumenes
+                .into_iter()
+                .map(|resumen| ContenedorIpc {
+                    nombre: resumen
+                        .names
+                        .and_then(|nombres| nombres.into_iter().next())
+                        .unwrap_or_default()
+                        .trim_start_matches('/')
+                        .to_owned(),
+                    estado: resumen.state.unwrap_or_default().to_lowercase(),
+                    etiquetas: resumen
+                        .labels
+                        .unwrap_or_default()
+                        .into_iter()
+                        .collect::<Vec<_>>(),
+                })
+                .collect();
+            RespuestaMotor::Catalogo { contenedores }
+        }
+        Err(causa) => fallo_de_docker(crate::docker::Error::del_socket("daemon", causa)),
     }
 }
 
@@ -1041,7 +1093,9 @@ mod pruebas {
     fn un_fallo_del_socket_no_publica_la_ruta_ni_la_credencial() {
         let respuesta = fallo_de_docker(crate::docker::Error::MotorNoDisponible {
             socket: String::from("unix:///run/secreto/docker.sock?token=CLAVE"),
-            causa: bollard::errors::Error::RequestTimeoutError,
+            causa: crate::docker::CausaDelMotor::Biblioteca(
+                bollard::errors::Error::RequestTimeoutError,
+            ),
         });
 
         let RespuestaMotor::Fallo { mensaje, .. } = respuesta else {
@@ -1073,5 +1127,68 @@ mod pruebas {
             String::from("/var/lib/otra-base.db"),
         ];
         assert!(confinamiento_valido(&raiz, &cmd));
+    }
+
+    /// La orden nueva del catálogo pasa por la misma comprobación de UID.
+    #[tokio::test]
+    async fn listar_contenedores_con_uid_ajeno_no_obtiene_respuesta() {
+        let ruta = SocketDePrueba::nuevo();
+        let uid_actual = std::fs::metadata("/proc/self")
+            .expect("/proc/self existe")
+            .uid();
+        let servidor = tokio::spawn(servir(ajustes(&ruta, uid_actual.wrapping_add(1))));
+        esperar_socket(&ruta.0).await;
+
+        let mut canal = conectar(&ruta.0.to_string_lossy())
+            .await
+            .expect("conecta al IPC del motor");
+        escribir(&mut canal, br#""ListarContenedores""#)
+            .await
+            .expect("envía la orden");
+        let desenlace = tokio::time::timeout(Duration::from_millis(300), recibir(&mut canal)).await;
+
+        assert!(
+            matches!(desenlace, Err(_) | Ok(Err(_))),
+            "un UID ajeno recibió catálogo: {desenlace:?}"
+        );
+        servidor.abort();
+    }
+
+    /// Con el UID correcto, `ListarContenedores` llega al daemon: si el daemon
+    /// no contesta, el fallo es del motor y no de protocolo.
+    #[tokio::test]
+    async fn listar_contenedores_con_el_uid_correcto_habla_con_el_daemon() {
+        let ruta = SocketDePrueba::nuevo();
+        let uid_actual = std::fs::metadata("/proc/self")
+            .expect("/proc/self existe")
+            .uid();
+        let servidor = tokio::spawn(servir(ajustes(&ruta, uid_actual)));
+        esperar_socket(&ruta.0).await;
+
+        let mut canal = conectar(&ruta.0.to_string_lossy())
+            .await
+            .expect("conecta al IPC del motor");
+        escribir(&mut canal, br#""ListarContenedores""#)
+            .await
+            .expect("envía la orden");
+        let respuesta = tokio::time::timeout(Duration::from_secs(2), recibir(&mut canal))
+            .await
+            .expect("el motor contesta")
+            .expect("la respuesta llega entera");
+
+        assert!(
+            matches!(
+                &respuesta,
+                RespuestaMotor::Fallo {
+                    clase: ClaseFallo::Motor,
+                    ..
+                } | RespuestaMotor::Fallo {
+                    clase: ClaseFallo::Socket,
+                    ..
+                }
+            ),
+            "la orden no llegó al daemon: {respuesta:?}"
+        );
+        servidor.abort();
     }
 }

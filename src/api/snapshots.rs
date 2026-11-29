@@ -2201,6 +2201,7 @@ mod tests {
                 keep_monthly: 6,
                 enabled: true,
                 name: nombre_de_tarea_de_prueba(),
+                stop_containers: Vec::new(),
             })
             .await
             .expect("la tarea de la restauración se da de alta");

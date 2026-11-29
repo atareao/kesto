@@ -146,6 +146,12 @@ pub struct AltaDeTareaDelCable {
     pub enabled: bool,
     /// Nombre legible de la tarea: `Option` en el cable, obligatorio ya recortado en la fila.
     pub name: Option<String>,
+    /// Contenedores a parar antes de la copia, por nombre y no por identificador.
+    ///
+    /// `Vec<String>` y no `Option`: una ausencia significa «ninguno», que es el
+    /// valor por defecto que conserva las peticiones escritas antes de este campo.
+    #[serde(default)]
+    pub stop_containers: Vec<String>,
 }
 
 /// Una tarea tal y como viaja por el cable: lo que devuelve la API.
@@ -184,6 +190,8 @@ pub struct TareaDelCable {
     pub created_at: String,
     /// Nombre legible de la tarea: obligatorio y único, nunca vacío.
     pub name: String,
+    /// Contenedores que se paran antes de la copia y se reinician después.
+    pub stop_containers: Vec<String>,
 }
 
 impl TareaDelCable {
@@ -209,6 +217,7 @@ impl TareaDelCable {
                 AppError::Other(format!("la fecha de la fila no se pudo formatear: {error}"))
             })?,
             name: fila.name.clone(),
+            stop_containers: fila.stop_containers.clone(),
         })
     }
 }
@@ -416,6 +425,87 @@ fn nombre_del_cuerpo(cuerpo: &AltaDeTareaDelCable) -> Result<String, AppError> {
     texto::obligatorio("name", cuerpo.name.as_deref(), texto::COTA_NOMBRE)
 }
 
+/// Comprueba los nombres contra el catálogo vivo del motor y devuelve la lista normalizada.
+///
+/// El catálogo lo pide la API por el **canal IPC**: el proceso sin privilegios no abre
+/// nunca un socket de Docker. Un canal caído es `503` —no es una petición mal formada— y
+/// no se escribe nada; un nombre que no está en marcha, que pertenece a la
+/// infraestructura o que es el target es `400` y nombra siempre `stop_containers`, sin
+/// repetir el valor que llegó.
+async fn contenedores_del_cuerpo(
+    estado: &AppState,
+    target_id: Uuid,
+    cuerpo: &AltaDeTareaDelCable,
+) -> Result<Vec<String>, AppError> {
+    if cuerpo.stop_containers.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let rechazo = || {
+        AppError::InvalidInput(
+            "el campo `stop_containers` solo admite nombres de contenedores en marcha que no sean \
+             el target ni la infraestructura de Kesto"
+                .to_owned(),
+        )
+    };
+
+    // La sintaxis y las exclusiones se juzgan antes de hablar con el motor: un nombre
+    // imposible no necesita catálogo, y así un cuerpo inválido no depende de que el
+    // socket IPC esté levantado.
+    let target = estado.db.targets.leer(&target_id).await?;
+    let nombre_target = target.and_then(|fila| fila.container_name);
+    let mut reservados = Vec::new();
+    reservados.extend(
+        crate::ipc::INFRAESTRUCTURA
+            .iter()
+            .map(|nombre| (*nombre).to_owned()),
+    );
+    if let Some(nombre) = nombre_target {
+        reservados.push(nombre);
+    }
+    for nombre in &cuerpo.stop_containers {
+        let valido = !nombre.is_empty()
+            && nombre.len() <= 128
+            && nombre
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+            && nombre
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+        if !valido || reservados.iter().any(|reservado| reservado == nombre) {
+            return Err(rechazo());
+        }
+    }
+
+    // Solo aquí, con todos los nombres ya admisibles, se consulta el catálogo vivo.
+    let cliente = crate::docker::ipc_cliente::Cliente::conectar(
+        &estado.config.motor_socket,
+        std::time::Duration::from_secs(5),
+    )
+    .map_err(|causa| AppError::ServiceUnavailable(causa.to_string()))?;
+    let catalogo = cliente
+        .listar_contenedores()
+        .await
+        .map_err(|causa| AppError::ServiceUnavailable(causa.to_string()))?;
+
+    let mut aceptados = Vec::new();
+    for nombre in &cuerpo.stop_containers {
+        let en_marcha = catalogo.iter().any(|contenedor| {
+            let nombre_del_daemon = contenedor.nombre.trim_start_matches('/');
+            nombre_del_daemon == nombre && contenedor.estado == "running"
+        });
+        if !en_marcha {
+            return Err(rechazo());
+        }
+        if !aceptados.contains(nombre) {
+            aceptados.push(nombre.clone());
+        }
+    }
+
+    Ok(aceptados)
+}
+
 /// Valida el cuerpo y lo convierte en el alta de la capa de acceso.
 ///
 /// La retención se comprueba **antes de tocar la base**: un cuerpo que no puede ser válido por sí
@@ -443,6 +533,7 @@ async fn alta_desde(
 
     let target_id = target_resuelto(estado, &cuerpo.target_id).await?;
     let repository_id = repositorio_resuelto(estado, &cuerpo.repository_id).await?;
+    let stop_containers = contenedores_del_cuerpo(estado, target_id, cuerpo).await?;
 
     Ok(AltaDeTarea {
         target_id,
@@ -453,6 +544,7 @@ async fn alta_desde(
         keep_monthly: cuerpo.keep_monthly,
         enabled: cuerpo.enabled,
         name,
+        stop_containers,
     })
 }
 
@@ -576,6 +668,7 @@ pub async fn actualizar(
         enabled: alta.enabled,
         created_at: actual.created_at,
         name: alta.name,
+        stop_containers: alta.stop_containers,
     };
 
     if !state.db.tareas.actualizar(&fila).await? {
@@ -630,6 +723,52 @@ pub async fn borrar(
 /// `409` es **atómica** —vive en la capa de acceso, en `alta_si_no_hay_ninguna_en_curso`—, y una
 /// lectura previa aquí reintroduciría la carrera que esa guarda cerró: entre la lectura y el
 /// `INSERT` caben las peticiones de otro. Está medido: con la forma «leer y luego insertar» pasaban
+/// Rechaza un disparo cuya tarea guarde una lista que ya no es admisible.
+///
+/// La validación del alta no basta: la variable global siembra listas antiguas y
+/// un target puede haber cambiado de contenedor desde entonces. El motor volverá
+/// a excluir target e infraestructura, pero el operador necesita un `400` que
+/// nombre el campo antes de que se encole nada.
+async fn validar_contenedores_guardados(estado: &AppState, id: Uuid) -> Result<(), AppError> {
+    let Some(tarea) = estado.db.tareas.leer(&id).await? else {
+        return Err(tarea_ausente());
+    };
+    if tarea.stop_containers.is_empty() {
+        return Ok(());
+    }
+    let target = estado
+        .db
+        .targets
+        .leer(&tarea.target_id)
+        .await?
+        .and_then(|fila| fila.container_name);
+    let rechazo = || {
+        AppError::InvalidInput(
+            "el campo `stop_containers` contiene un contenedor del target, de la \
+             infraestructura o con un nombre no válido"
+                .to_owned(),
+        )
+    };
+    for nombre in &tarea.stop_containers {
+        let valido = !nombre.is_empty()
+            && nombre.len() <= 128
+            && nombre
+                .chars()
+                .next()
+                .is_some_and(|caracter| caracter.is_ascii_alphanumeric())
+            && nombre.chars().all(|caracter| {
+                caracter.is_ascii_alphanumeric() || matches!(caracter, '_' | '.' | '-')
+            });
+        if !valido
+            || crate::ipc::INFRAESTRUCTURA.contains(&nombre.as_str())
+            || target.as_deref() == Some(nombre.as_str())
+        {
+            return Err(rechazo());
+        }
+    }
+    Ok(())
+}
+
 /// **tres de seis** disparos simultáneos sobre la misma tarea.
 ///
 /// # Una tarea desactivada también se dispara
@@ -650,6 +789,7 @@ pub async fn disparar(
     Path(id): Path<String>,
 ) -> Result<ApiResponse, AppError> {
     let uuid = identificador(&id)?;
+    validar_contenedores_guardados(&state, uuid).await?;
 
     let ejecucion = state.motor.encolar(uuid).await.map_err(del_motor)?;
 
@@ -981,6 +1121,9 @@ mod tests {
             // es una cadena, nunca `null`.
             "name",
             "repository_id",
+            // La `0011` (issue #226) añade la lista por tarea: la vista del §3 la publica
+            // siempre, aunque esté vacía.
+            "stop_containers",
             "target_id",
         ]);
 
@@ -1377,6 +1520,7 @@ mod tests {
                     keep_monthly: 12,
                     enabled: true,
                     name: nombre_de_tarea_de_prueba(),
+                    stop_containers: Vec::new(),
                 })
                 .await
                 .expect("la tarea de la siembra se da de alta");
@@ -3291,6 +3435,304 @@ mod tests {
         assert_eq!(
             filas, 0,
             "una petición rechazada no puede dejar fila escrita: quedaron {filas}"
+        );
+    }
+
+    /// Estado sobre una base propia con el socket del catálogo inyectado.
+    async fn estado_con_catalogo(socket: &str) -> (DirectorioDePrueba, SqlitePool, AppState) {
+        let (directorio, pool, clave) = base_con_clave().await;
+        let config = crate::test_support::config_con_socket(&directorio.dsn(), socket);
+        let estado = estado_de_prueba(
+            config,
+            EstadoDeBase::nuevo(pool.clone(), Arc::clone(&clave)),
+        );
+
+        (directorio, pool, estado)
+    }
+
+    #[tokio::test]
+    async fn una_lista_vacia_se_guarda_y_vuelve_en_la_respuesta() {
+        let router = api_router(estado_desarrollo().await);
+        let target = target_de_prueba(&router, "target-de-stop-vacio").await;
+        let repositorio = repositorio_de_prueba(&router, "repo-de-stop-vacio").await;
+        let mut cuerpo = cuerpo_de_tarea(&target, &repositorio);
+        cuerpo["stop_containers"] = serde_json::json!([]);
+
+        let respuesta = post_json(router, "/api/v1/jobs", &cuerpo).await;
+        let status = respuesta.status();
+        let cuerpo = body_json(respuesta).await;
+
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "contestó {status} con {cuerpo}"
+        );
+        assert_eq!(cuerpo["data"]["stop_containers"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn una_lista_valida_se_guarda_y_vuelve_en_la_respuesta() {
+        let (socket, _motor) =
+            crate::test_support::motor_con_catalogo(&[("gitea", "running")]).await;
+        let (_directorio, pool, estado) = estado_con_catalogo(&socket).await;
+        let router = api_router(estado);
+        let target = target_de_prueba(&router, "target-de-stop-valido").await;
+        let repositorio = repositorio_de_prueba(&router, "repo-de-stop-valido").await;
+        let mut cuerpo = cuerpo_de_tarea(&target, &repositorio);
+        cuerpo["stop_containers"] = serde_json::json!(["gitea"]);
+
+        let respuesta = post_json(router.clone(), "/api/v1/jobs", &cuerpo).await;
+        let status = respuesta.status();
+        let cuerpo = body_json(respuesta).await;
+
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "contestó {status} con {cuerpo}"
+        );
+        assert_eq!(
+            cuerpo["data"]["stop_containers"],
+            serde_json::json!(["gitea"])
+        );
+        let guardado: String =
+            sqlx::query_scalar("SELECT stop_containers FROM backup_jobs WHERE id = ?1")
+                .bind(cuerpo["data"]["id"].as_str().expect("la fila tiene id"))
+                .fetch_one(&pool)
+                .await
+                .expect("la tarea se guardó");
+        assert_eq!(guardado, "[\"gitea\"]");
+    }
+
+    #[tokio::test]
+    async fn el_contenedor_target_se_rechaza_nombrando_el_campo() {
+        let (socket, _motor) =
+            crate::test_support::motor_con_catalogo(&[("contenedor-de-pruebas", "running")]).await;
+        let (_directorio, pool, estado) = estado_con_catalogo(&socket).await;
+        let router = api_router(estado);
+        let target = target_de_prueba(&router, "target-de-stop-target").await;
+        let repositorio = repositorio_de_prueba(&router, "repo-de-stop-target").await;
+        let mut cuerpo = cuerpo_de_tarea(&target, &repositorio);
+        cuerpo["stop_containers"] = serde_json::json!(["contenedor-de-pruebas"]);
+
+        let respuesta = post_json(router, "/api/v1/jobs", &cuerpo).await;
+        let status = respuesta.status();
+        let cuerpo = body_json(respuesta).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "contestó {status} con {cuerpo}"
+        );
+        assert!(
+            cuerpo["message"]
+                .as_str()
+                .is_some_and(|mensaje| mensaje.contains("stop_containers"))
+        );
+        let filas: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM backup_jobs")
+            .fetch_one(&pool)
+            .await
+            .expect("la tabla se puede contar");
+        assert_eq!(filas, 0, "el rechazo no puede dejar fila");
+    }
+
+    #[tokio::test]
+    async fn la_infraestructura_se_rechaza_nombrando_el_campo() {
+        let (socket, _motor) =
+            crate::test_support::motor_con_catalogo(&[("kesto", "running")]).await;
+        let (_directorio, pool, estado) = estado_con_catalogo(&socket).await;
+        let router = api_router(estado);
+        let target = target_de_prueba(&router, "target-de-stop-infra").await;
+        let repositorio = repositorio_de_prueba(&router, "repo-de-stop-infra").await;
+        let mut cuerpo = cuerpo_de_tarea(&target, &repositorio);
+        cuerpo["stop_containers"] = serde_json::json!(["kesto"]);
+
+        let respuesta = post_json(router, "/api/v1/jobs", &cuerpo).await;
+        let status = respuesta.status();
+        let cuerpo = body_json(respuesta).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "contestó {status} con {cuerpo}"
+        );
+        assert!(
+            cuerpo["message"]
+                .as_str()
+                .is_some_and(|mensaje| mensaje.contains("stop_containers"))
+        );
+        let filas: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM backup_jobs")
+            .fetch_one(&pool)
+            .await
+            .expect("la tabla se puede contar");
+        assert_eq!(filas, 0, "el rechazo no puede dejar fila");
+    }
+
+    #[tokio::test]
+    async fn un_nombre_con_caracteres_prohibidos_se_rechaza() {
+        let router = api_router(estado_desarrollo().await);
+        let target = target_de_prueba(&router, "target-de-stop-caracteres").await;
+        let repositorio = repositorio_de_prueba(&router, "repo-de-stop-caracteres").await;
+        let mut cuerpo = cuerpo_de_tarea(&target, &repositorio);
+        cuerpo["stop_containers"] = serde_json::json!(["contenedor/raro"]);
+
+        let respuesta = post_json(router, "/api/v1/jobs", &cuerpo).await;
+        let status = respuesta.status();
+        let cuerpo = body_json(respuesta).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "contestó {status} con {cuerpo}"
+        );
+        assert!(
+            cuerpo["message"]
+                .as_str()
+                .is_some_and(|mensaje| mensaje.contains("stop_containers"))
+        );
+    }
+
+    #[tokio::test]
+    async fn un_contenedor_ausente_o_parado_se_rechaza() {
+        for (catalogo, nombre) in [(vec![], "gitea"), (vec![("gitea", "exited")], "gitea")] {
+            let (socket, _motor) = crate::test_support::motor_con_catalogo(&catalogo).await;
+            let (_directorio, pool, estado) = estado_con_catalogo(&socket).await;
+            let router = api_router(estado);
+            let target = target_de_prueba(
+                &router,
+                &format!("target-de-stop-{nombre}-{:?}", catalogo.len()),
+            )
+            .await;
+            let repositorio = repositorio_de_prueba(
+                &router,
+                &format!("repo-de-stop-{nombre}-{:?}", catalogo.len()),
+            )
+            .await;
+            let mut cuerpo = cuerpo_de_tarea(&target, &repositorio);
+            cuerpo["stop_containers"] = serde_json::json!([nombre]);
+
+            let respuesta = post_json(router, "/api/v1/jobs", &cuerpo).await;
+            let status = respuesta.status();
+            let cuerpo = body_json(respuesta).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "contestó {status} con {cuerpo}"
+            );
+            assert!(
+                cuerpo["message"]
+                    .as_str()
+                    .is_some_and(|mensaje| mensaje.contains("stop_containers"))
+            );
+            let filas: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM backup_jobs")
+                .fetch_one(&pool)
+                .await
+                .expect("la tabla se puede contar");
+            assert_eq!(filas, 0, "el rechazo no puede dejar fila");
+        }
+    }
+
+    #[tokio::test]
+    async fn un_catalogo_que_no_contesta_contesta_503_sin_guardar() {
+        let (_directorio, pool, estado) =
+            estado_con_catalogo("/no/existe/kesto-catalogo-caido.sock").await;
+        let router = api_router(estado);
+        let target = target_de_prueba(&router, "target-de-stop-caido").await;
+        let repositorio = repositorio_de_prueba(&router, "repo-de-stop-caido").await;
+        let mut cuerpo = cuerpo_de_tarea(&target, &repositorio);
+        cuerpo["stop_containers"] = serde_json::json!(["gitea"]);
+
+        let respuesta = post_json(router, "/api/v1/jobs", &cuerpo).await;
+        let status = respuesta.status();
+        let cuerpo = body_json(respuesta).await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "contestó {status} con {cuerpo}"
+        );
+        let filas: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM backup_jobs")
+            .fetch_one(&pool)
+            .await
+            .expect("la tabla se puede contar");
+        assert_eq!(filas, 0, "sin catálogo no se guarda nada");
+    }
+
+    #[tokio::test]
+    async fn la_edicion_guarda_y_devuelve_la_lista() {
+        let (socket, _motor) =
+            crate::test_support::motor_con_catalogo(&[("gitea", "running")]).await;
+        let (_directorio, pool, estado) = estado_con_catalogo(&socket).await;
+        let router = api_router(estado);
+        let target = target_de_prueba(&router, "target-de-stop-edicion").await;
+        let repositorio = repositorio_de_prueba(&router, "repo-de-stop-edicion").await;
+        let id = {
+            let respuesta = post_json(
+                router.clone(),
+                "/api/v1/jobs",
+                &cuerpo_de_tarea(&target, &repositorio),
+            )
+            .await;
+            let cuerpo = body_json(respuesta).await;
+            cuerpo["data"]["id"]
+                .as_str()
+                .expect("id del alta")
+                .to_owned()
+        };
+
+        let mut cuerpo = cuerpo_de_tarea(&target, &repositorio);
+        cuerpo["stop_containers"] = serde_json::json!(["gitea"]);
+        let respuesta = put_json(router, &format!("/api/v1/jobs/{id}"), &cuerpo).await;
+        let status = respuesta.status();
+        let cuerpo = body_json(respuesta).await;
+
+        assert_eq!(status, StatusCode::OK, "contestó {status} con {cuerpo}");
+        assert_eq!(
+            cuerpo["data"]["stop_containers"],
+            serde_json::json!(["gitea"])
+        );
+        let guardado: String =
+            sqlx::query_scalar("SELECT stop_containers FROM backup_jobs WHERE id = ?1")
+                .bind(&id)
+                .fetch_one(&pool)
+                .await
+                .expect("la edición se guardó");
+        assert_eq!(guardado, "[\"gitea\"]");
+    }
+
+    /// Un disparo no puede encolar una tarea cuya lista guardada incluya la
+    /// infraestructura, aunque esa lista viniera de la variable global.
+    #[tokio::test]
+    async fn el_disparo_rechaza_una_lista_guardada_no_valida() {
+        let (socket, _motor) =
+            crate::test_support::motor_con_catalogo(&[("gitea", "running")]).await;
+        let (_directorio, pool, estado) = estado_con_catalogo(&socket).await;
+        let router = api_router(estado);
+        let target = target_de_prueba(&router, "target-de-disparo-invalido").await;
+        let repositorio = repositorio_de_prueba(&router, "repo-de-disparo-invalido").await;
+        let mut cuerpo = cuerpo_de_tarea(&target, &repositorio);
+        cuerpo["stop_containers"] = serde_json::json!(["gitea"]);
+
+        let respuesta = post_json(router.clone(), "/api/v1/jobs", &cuerpo).await;
+        let creado = body_json(respuesta).await;
+        let id = creado["data"]["id"]
+            .as_str()
+            .expect("el alta devolvió un id")
+            .to_owned();
+
+        sqlx::query("UPDATE backup_jobs SET stop_containers = '[\"kesto\"]' WHERE id = ?1")
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .expect("la tarea se puede sembrar con una lista inválida");
+
+        let respuesta = post(router, &format!("/api/v1/jobs/{id}/run")).await;
+        let status = respuesta.status();
+        let cuerpo = body_json(respuesta).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "contestó {status} con {cuerpo}"
+        );
+        assert!(
+            cuerpo["message"]
+                .as_str()
+                .is_some_and(|mensaje| mensaje.contains("stop_containers"))
         );
     }
 }

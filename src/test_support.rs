@@ -2721,3 +2721,72 @@ mod inodos {
         assert_eq!(aviso_de_inodos(None, 50_000), None);
     }
 }
+
+/// Socket IPC falso que contesta a `ListarContenedores` con el catálogo dado.
+///
+/// Habla el framing del contrato con JSON literal: es un doble del **motor**, no
+/// del daemon, y por eso la API puede ejercitarse sin abrir ningún socket de
+/// Docker. Solo escucha: la comprobación del UID es cosa del servidor del motor
+/// y se prueba en su módulo.
+pub(crate) async fn motor_con_catalogo(
+    contenedores: &[(&str, &str)],
+) -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    static CONTADOR: AtomicU64 = AtomicU64::new(0);
+    let ruta = std::env::temp_dir().join(format!(
+        "kesto-catalogo-{}-{}.sock",
+        std::process::id(),
+        CONTADOR.fetch_add(1, Ordering::Relaxed)
+    ));
+    let escucha = tokio::net::UnixListener::bind(&ruta).expect("el socket falso se enlaza");
+    let catalogo = serde_json::json!({
+        "Catalogo": {
+            "contenedores": contenedores
+                .iter()
+                .map(|(nombre, estado)| serde_json::json!({
+                    "nombre": nombre,
+                    "estado": estado,
+                    "etiquetas": Vec::<String>::new()
+                }))
+                .collect::<Vec<_>>()
+        }
+    });
+
+    let tarea = tokio::spawn(async move {
+        while let Ok((mut canal, _)) = escucha.accept().await {
+            let catalogo = catalogo.clone();
+            tokio::spawn(async move {
+                let mut cabecera = [0_u8; 4];
+                if canal.read_exact(&mut cabecera).await.is_err() {
+                    return;
+                }
+                let longitud = u32::from_be_bytes(cabecera) as usize;
+                if longitud == 0 || longitud > 1024 * 1024 {
+                    return;
+                }
+                let mut cuerpo = vec![0_u8; longitud];
+                if canal.read_exact(&mut cuerpo).await.is_err() {
+                    return;
+                }
+                if !String::from_utf8_lossy(&cuerpo).contains("ListarContenedores") {
+                    return;
+                }
+                let Ok(bytes) = serde_json::to_vec(&catalogo) else {
+                    return;
+                };
+                let _ = canal.write_all(&(bytes.len() as u32).to_be_bytes()).await;
+                let _ = canal.write_all(&bytes).await;
+            });
+        }
+    });
+
+    (ruta.to_string_lossy().into_owned(), tarea)
+}
+
+/// Configuración de prueba con el socket IPC que se quiere, sin tocar el entorno.
+pub(crate) fn config_con_socket(dsn: &str, socket: &str) -> Config {
+    let mut config = config_con_dsn(dsn);
+    config.motor_socket = socket.to_owned();
+    config
+}
