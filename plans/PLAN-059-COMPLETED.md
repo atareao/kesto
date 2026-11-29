@@ -1,6 +1,6 @@
 # PLAN-059 — Migrar el despliegue de co1 al compose SEC-06 (API + motor)
 
-- Issue: #173 — SEC-06 (2/2): separar el privilegio del motor del de la API (abierto, asignado a atareao).
+- Issue: #173 — SEC-06 (2/2): separar el privilegio del motor del de la API (cerrado, asignado a atareao).
 - Fecha: 2026-11-29.
 - Contexto: los backups de hoy fallan en co1. El contenedor `kesto` arranca con WARN «el motor de copias no puede hablar con el motor de contenedores ... el socket del motor de contenedores no existe: /run/kesto/motor.sock». El compose de co1 (`/home/lorenzo/docker/dockge/stacks/kesto/compose.yaml`, proyecto `kesto`, Dockge) es pre-SEC-06: un único servicio que monta `/var/run/docker.sock:ro` directamente en la API y no define `kesto-motor` ni el volumen `kesto_ipc`. El panel funciona; los jobs que vuelcan contenedores fallan.
 

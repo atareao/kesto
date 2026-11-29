@@ -1,6 +1,6 @@
 # FEATURE-059 — Migración del despliegue de co1 a la separación de privilegios SEC-06
 
-- Issue: #173 (SEC-06 2/2) · Plan: `plans/PLAN-059.md` · Fecha: 2026-11-29.
+- Issue: #173 (SEC-06 2/2) · Plan: `plans/PLAN-059-COMPLETED.md` · Fecha: 2026-11-29.
 
 ## Qué es
 
