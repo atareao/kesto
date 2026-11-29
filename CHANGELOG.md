@@ -1,4 +1,13 @@
 # Changelog
+## [0.20.0] - 2026-11-29
+
+### Documentation
+
+- *(stop-containers)* Spec, plan y documentación de la feature
+
+### Features
+
+- *(stop-containers)* Configurar paradas por tarea desde el panel
 ## [0.19.2] - 2026-11-29
 
 ### Bug Fixes
@@ -14,6 +23,10 @@
 - Plan y change de panel-listados-paginados (#222)
 - Marcar verificaciones del fix de listados paginados
 - Archivar fix de listados paginados y cerrar plan
+
+### Miscellaneous Tasks
+
+- Release v0.19.2
 
 ### Testing
 
