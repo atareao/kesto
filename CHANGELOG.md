@@ -1,4 +1,18 @@
 # Changelog
+## [0.19.1] - 2026-11-29
+
+### Bug Fixes
+
+- *(panel)* Detectar sesión desde /api/v1/auth/session
+
+### Documentation
+
+- Cerrar SDD del fix de sesión OIDC del panel
+- Marcar checks del fix de sesión OIDC
+
+### Testing
+
+- *(panel)* Cubrir sesión OIDC sin auth_mode en health
 ## [0.19.0] - 2026-11-28
 
 ### Features
@@ -11,6 +25,7 @@
 
 - Archivar plan 055 (dedup-manifest / mysql change detector)
 - Archivar backup-container-stop
+- Release v0.19.0
 ## [0.18.1] - 2026-11-27
 
 ### Bug Fixes
