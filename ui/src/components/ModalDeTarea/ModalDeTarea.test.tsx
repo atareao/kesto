@@ -7,6 +7,8 @@ import { repositorio, tarea, target } from '../../../tests/fixtures'
 import type { Job } from '../../services/api/types'
 import { ModalDeTarea } from './ModalDeTarea'
 
+vi.mock('../../api/contenedores', () => ({ listarContenedores: vi.fn(async () => []) }))
+
 type Usuario = ReturnType<typeof userEvent.setup>
 
 const TARGETS = [target({ id: 't1', name: 'web' })]
@@ -123,6 +125,7 @@ describe('ModalDeTarea', () => {
       keep_weekly: 4,
       keep_monthly: 6,
       enabled: true,
+      stop_containers: [],
     })
     expect(onCerrar).toHaveBeenCalled()
   })

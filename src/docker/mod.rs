@@ -31,18 +31,31 @@ pub(crate) use cliente::{codigo_de_salida, exigir_la_etiqueta_de_fuente};
 // el mismo transporte bollard que usa el motor, o las pruebas `#[ignore]`
 // intentarían hablar con Docker por el canal IPC y se colgarían. La API de
 // producción —sin `motor` y sin `test`— sigue usando solo el cliente IPC.
-#[cfg(not(any(feature = "motor", test)))]
-mod ipc_cliente;
+// El transporte IPC se compila también en las pruebas: la API lo usa para pedir el
+// catálogo al motor falso del arnés, que habla el framing del contrato y no un
+// socket de Docker.
+#[cfg(any(test, not(feature = "motor")))]
+pub(crate) mod ipc_cliente;
 #[cfg(not(any(feature = "motor", test)))]
 pub use ipc_cliente::Cliente;
 
 /// Causa del fallo, según el proceso: el error de la biblioteca en el motor y
 /// en el arnés de pruebas, el del canal IPC en la API de producción.
-#[cfg(any(feature = "motor", test))]
-type CausaDelMotor = bollard::errors::Error;
-/// Causa del fallo en la API, que no enlaza la biblioteca del daemon.
-#[cfg(not(any(feature = "motor", test)))]
-type CausaDelMotor = crate::ipc::Error;
+///
+/// Es un enum y no un alias `cfg`: los dos clientes conviven en la compilación
+/// de pruebas —el arnés de `e2e` usa el transporte de `bollard` y la API usa el
+/// IPC—, así que el tipo tiene que poder representar las dos causas a la vez
+/// sin rebajarlas a una cadena.
+#[derive(Debug, thiserror::Error)]
+pub enum CausaDelMotor {
+    /// Causa informada por la biblioteca del daemon.
+    #[cfg(any(feature = "motor", test))]
+    #[error(transparent)]
+    Biblioteca(#[from] bollard::errors::Error),
+    /// Causa informada por el canal IPC entre la API y el motor.
+    #[error(transparent)]
+    Ipc(#[from] crate::ipc::Error),
+}
 
 use std::time::Duration;
 
@@ -363,7 +376,7 @@ impl Error {
             },
             causa => Self::MotorNoContesta {
                 contenedor: contenedor.to_owned(),
-                causa,
+                causa: CausaDelMotor::Biblioteca(causa),
             },
         }
     }
@@ -380,7 +393,7 @@ impl Error {
             },
             causa => Self::MotorNoDisponible {
                 socket: socket.to_owned(),
-                causa,
+                causa: CausaDelMotor::Biblioteca(causa),
             },
         }
     }
@@ -618,7 +631,7 @@ mod tests {
 
 #[cfg(test)]
 mod pruebas_de_redaccion {
-    use super::Error;
+    use super::{CausaDelMotor, Error};
 
     /// El `Display` de este error llega al panel: ni la ruta del socket ni una credencial
     /// incrustada en ella pueden cruzar esa frontera.
@@ -627,7 +640,7 @@ mod pruebas_de_redaccion {
         let socket = String::from("/run/secreto/motor.sock?token=CLAVE");
         let error = Error::MotorNoDisponible {
             socket: socket.clone(),
-            causa: bollard::errors::Error::RequestTimeoutError,
+            causa: CausaDelMotor::Biblioteca(bollard::errors::Error::RequestTimeoutError),
         };
 
         let motivo = error.to_string();

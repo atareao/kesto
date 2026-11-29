@@ -1,12 +1,16 @@
-import { useImperativeHandle, useRef, useState } from 'react'
+import { useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react'
 import type { Ref } from 'react'
-import { Alert, Form, Input, InputNumber, Modal, Select, Space, Switch } from 'antd'
+import { Alert, Button, Form, Input, InputNumber, Modal, Select, Space, Switch } from 'antd'
 import type { FormInstance } from 'antd'
 import { ErrorDeApi } from '../../services/api/envelope'
-import type { AltaJob, Job, Repository, Target } from '../../services/api/types'
+import type { AltaJob, Contenedor, Job, Repository, Target } from '../../services/api/types'
 import { mensajeDeError } from '../../services/errores'
 import { CRON_POR_DEFECTO, GeneradorCron } from '../GeneradorCron/GeneradorCron'
 import { useActualizarTarea, useCrearTarea } from '../../hooks/useTareas'
+import { useContenedores } from '../../hooks/useContenedores'
+
+/** Infraestructura de Kesto: nunca se para desde una tarea de copia. */
+const CONTENEDORES_EXCLUIDOS = new Set(['kesto', 'kesto-motor', 'kesto-ipc-init'])
 
 /** Valores del formulario, que coinciden con el cuerpo del alta. */
 export interface ValoresDeTarea {
@@ -19,6 +23,8 @@ export interface ValoresDeTarea {
   keep_weekly: number
   keep_monthly: number
   enabled: boolean
+  /** Nombres de contenedores a parar y reiniciar alrededor de la copia. */
+  stop_containers: string[]
 }
 
 export interface PropsDeModalDeTarea {
@@ -41,6 +47,7 @@ const VALORES_POR_DEFECTO: ValoresDeTarea = {
   keep_weekly: 4,
   keep_monthly: 6,
   enabled: true,
+  stop_containers: [],
 }
 
 function valoresDe(tarea: Job): ValoresDeTarea {
@@ -56,6 +63,8 @@ function valoresDe(tarea: Job): ValoresDeTarea {
     keep_weekly: tarea.keep_weekly,
     keep_monthly: tarea.keep_monthly,
     enabled: tarea.enabled,
+    // Un backend anterior puede no publicar la clave: el alta la manda vacía.
+    stop_containers: tarea.stop_containers ?? [],
   }
 }
 
@@ -89,6 +98,10 @@ interface PropsDelFormularioDeTarea {
   tarea: Job | null
   targets: readonly Target[]
   repositorios: readonly Repository[]
+  contenedores: readonly Contenedor[]
+  catalogoCargando: boolean
+  errorDelCatalogo: boolean
+  onReintentar: () => void
   formulario: Ref<FormInstance<ValoresDeTarea>>
 }
 
@@ -103,10 +116,44 @@ function FormularioDeTarea({
   tarea,
   targets,
   repositorios,
+  contenedores,
+  catalogoCargando,
+  errorDelCatalogo,
+  onReintentar,
   formulario,
 }: PropsDelFormularioDeTarea) {
   const [form] = Form.useForm<ValoresDeTarea>()
   useImperativeHandle(formulario, () => form, [form])
+
+  // El target se lee del propio formulario: cambiarlo tiene que quitar
+  // inmediatamente su contenedor de las opciones ofrecidas.
+  const idDelTarget = Form.useWatch('target_id', form)
+  const contenedorDelTarget = targets.find((target) => target.id === idDelTarget)?.container_name
+
+  const opciones = useMemo(
+    () =>
+      contenedores
+        .filter(
+          (contenedor) =>
+            contenedor.state === 'running' &&
+            contenedor.name !== contenedorDelTarget &&
+            !CONTENEDORES_EXCLUIDOS.has(contenedor.name),
+        )
+        .map((contenedor) => ({ value: contenedor.name, label: contenedor.name })),
+    [contenedores, contenedorDelTarget],
+  )
+
+  // Si el nuevo target es uno de los contenedores elegidos, su nombre deja de
+  // ser válido: se quita del campo para que ni la etiqueta ni el cuerpo lo
+  // sigan enviando. El efecto solo depende del nombre del target.
+  useEffect(() => {
+    if (contenedorDelTarget === undefined || contenedorDelTarget === null) return
+    const seleccionados = (form.getFieldValue('stop_containers') as string[] | undefined) ?? []
+    if (!seleccionados.includes(contenedorDelTarget)) return
+    form.setFieldsValue({
+      stop_containers: seleccionados.filter((nombre) => nombre !== contenedorDelTarget),
+    })
+  }, [contenedorDelTarget, form])
 
   return (
     <Form
@@ -115,6 +162,21 @@ function FormularioDeTarea({
       requiredMark
       initialValues={tarea === null ? VALORES_POR_DEFECTO : valoresDe(tarea)}
     >
+      {errorDelCatalogo && (
+        <Alert
+          type="error"
+          showIcon
+          message="No se pudo cargar el catálogo de contenedores."
+          description="Reintenta antes de guardar: no se puede comprobar la lista elegida."
+          action={
+            <Button size="small" onClick={onReintentar}>
+              Reintentar
+            </Button>
+          }
+          style={{ marginBottom: 16 }}
+        />
+      )}
+
       <Form.Item
         label="Nombre"
         name="name"
@@ -149,6 +211,26 @@ function FormularioDeTarea({
             value: repositorio.id,
             label: repositorio.name,
           }))}
+        />
+      </Form.Item>
+
+      <Form.Item
+        label="Contenedores a parar"
+        name="stop_containers"
+        extra="Solo contenedores en marcha. Se excluyen el target y la infraestructura de Kesto."
+      >
+        <Select
+          mode="multiple"
+          allowClear
+          showSearch
+          placeholder="Elige contenedores a parar"
+          loading={catalogoCargando}
+          notFoundContent={
+            errorDelCatalogo
+              ? 'No se pudo cargar el catálogo de contenedores.'
+              : 'No hay contenedores disponibles.'
+          }
+          options={opciones}
         />
       </Form.Item>
 
@@ -207,11 +289,17 @@ export function ModalDeTarea({
   const [errorGeneral, setErrorGeneral] = useState<string | null>(null)
   const crear = useCrearTarea()
   const actualizar = useActualizarTarea()
+  const catalogo = useContenedores(abierto)
   const guardando = crear.isPending || actualizar.isPending
 
   const cerrar = () => {
     setErrorGeneral(null)
     onCerrar()
+  }
+
+  const reintentarCatalogo = () => {
+    formularioRef.current?.setFields([{ name: 'stop_containers', errors: [] }])
+    void catalogo.refetch()
   }
 
   const alGuardar = async () => {
@@ -224,6 +312,16 @@ export function ModalDeTarea({
     try {
       valores = await form.validateFields()
     } catch {
+      return
+    }
+
+    if (catalogo.isError) {
+      form.setFields([
+        {
+          name: 'stop_containers',
+          errors: ['No se pudo cargar el catálogo de contenedores; reintenta antes de guardar.'],
+        },
+      ])
       return
     }
 
@@ -249,31 +347,27 @@ export function ModalDeTarea({
       onCerrar()
     } catch (error) {
       if (error instanceof ErrorDeApi) {
-        // Los rechazos se reparten **por el campo que nombran**: el `409` del
-        // nombre duplicado y el `400` que cita `name` son del campo «Nombre»
-        // —es su nombre el que hay que corregir—, y el `400` del cron sigue
-        // señalándose en la expresión cron. Señalar el nombre sobre el cron
-        // manda a corregir el sitio equivocado.
-        if (error.status === 409) {
+        // Los rechazos se reparten **por el campo que nombran**, sin importar
+        // el código: el `409` del nombre duplicado y el `400` que cita `name`
+        // señalan «Nombre»; el `503` que cita `stop_containers` señala ese campo.
+        // El campo se lee **entre backticks** y se compara por su nombre
+        // completo, no por una subcadena suelta que casaría con cualquier
+        // mensaje que mencionara la palabra de pasada.
+        const campo = campoCitado(error.message)
+
+        if (error.status === 409 || campo === 'name') {
           form.setFields([{ name: 'name', errors: [error.message] }])
           return
         }
 
-        if (error.status === 400) {
-          // El campo se lee **entre backticks** y se compara por el nombre
-          // completo, no por una subcadena suelta que casaría con cualquier
-          // mensaje que mencionara la palabra de pasada.
-          const campo = campoCitado(error.message)
+        if (campo === 'cron_expression') {
+          form.setFields([{ name: 'cron_expression', errors: [error.message] }])
+          return
+        }
 
-          if (campo === 'cron_expression') {
-            form.setFields([{ name: 'cron_expression', errors: [error.message] }])
-            return
-          }
-
-          if (campo === 'name') {
-            form.setFields([{ name: 'name', errors: [error.message] }])
-            return
-          }
+        if (campo === 'stop_containers') {
+          form.setFields([{ name: 'stop_containers', errors: [error.message] }])
+          return
         }
       }
 
@@ -306,6 +400,10 @@ export function ModalDeTarea({
         tarea={tarea}
         targets={targets}
         repositorios={repositorios}
+        contenedores={catalogo.data ?? []}
+        catalogoCargando={catalogo.isPending}
+        errorDelCatalogo={catalogo.isError}
+        onReintentar={reintentarCatalogo}
         formulario={formularioRef}
       />
     </Modal>

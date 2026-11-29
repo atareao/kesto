@@ -113,6 +113,46 @@ impl Cliente {
         Ok(())
     }
 
+    /// Detiene un contenedor declarando el target de la copia. El transporte
+    /// directo no necesita el dato —la exclusión la aplica el motor—, pero la
+    /// firma es común a los dos clientes para que el motor de copias no tenga
+    /// que saber cuál está en uso.
+    pub async fn stop_container_con_target(
+        &self,
+        container: &str,
+        _target: Option<&str>,
+    ) -> Result<(), Error> {
+        self.stop_container(container).await
+    }
+
+    /// Devuelve el catálogo de contenedores, tal como lo ve el daemon.
+    pub async fn listar_contenedores(&self) -> Result<Vec<crate::ipc::ContenedorIpc>, Error> {
+        use bollard::container::ListContainersOptions;
+
+        let opciones = ListContainersOptions::<String> {
+            all: true,
+            ..Default::default()
+        };
+        let resumenes = self
+            .docker
+            .list_containers(Some(opciones))
+            .await
+            .map_err(|causa| Error::del_socket(&self.socket, causa))?;
+        Ok(resumenes
+            .into_iter()
+            .map(|resumen| crate::ipc::ContenedorIpc {
+                nombre: resumen
+                    .names
+                    .and_then(|nombres| nombres.into_iter().next())
+                    .unwrap_or_default()
+                    .trim_start_matches('/')
+                    .to_owned(),
+                estado: resumen.state.unwrap_or_default().to_lowercase(),
+                etiquetas: resumen.labels.unwrap_or_default().into_iter().collect(),
+            })
+            .collect())
+    }
+
     /// Inicia un contenedor existente.
     ///
     /// # Errors

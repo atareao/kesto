@@ -160,6 +160,7 @@ describe('tipos del cable', () => {
       keep_weekly: 4,
       keep_monthly: 6,
       enabled: true,
+      stop_containers: [],
       created_at: '2026-01-02T03:04:05Z',
     }
     const altaJob: AltaJob = {
@@ -171,6 +172,7 @@ describe('tipos del cable', () => {
       keep_weekly: 4,
       keep_monthly: 6,
       enabled: true,
+      stop_containers: [],
     }
     const encolada: EjecucionEncolada = { id: 'e', job_id: 'j', status: 'pending' }
     const execution: Execution = {

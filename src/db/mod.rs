@@ -349,7 +349,53 @@ pub async fn preparar(config: &Config) -> Result<SqlitePool, DbError> {
 pub async fn preparar_con(config: &Config, migrator: &Migrator) -> Result<SqlitePool, DbError> {
     let pool = abrir(&config.database_url).await?;
 
+    // La `0011` siembra desde la configuración **solo al aplicarse por primera
+    // vez**: un SQL no puede leer el entorno, y si la variable se releyera en cada
+    // arranque dejaría de ser el estado inicial para convertirse en una fuente
+    // permanente que pisa lo que el operador editó por la API.
+    let tenia_0011 = match sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 11 AND success = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    {
+        Ok(count) => count,
+        // En una base virgen la tabla de control todavía no existe: eso no es un
+        // fallo. Cualquier otro error sí lo es, porque interpretarlo como «no
+        // aplicada» dejaría que la siembra sobrescribiera lo que el operador editó.
+        Err(causa) if causa.to_string().contains("no such table") => 0,
+        Err(causa) => {
+            return Err(DbError::Consulta {
+                consulta: "lectura de `_sqlx_migrations` antes de migrar",
+                causa,
+            });
+        }
+    };
+    const VERSION_0011: i64 = 11;
+
     migrate::aplicar(&pool, migrator).await?;
+
+    if tenia_0011 == 0
+        && migrator
+            .migrations
+            .iter()
+            .any(|migracion| migracion.version == VERSION_0011)
+        && !config.stop_containers.is_empty()
+    {
+        let inicial =
+            serde_json::to_string(&config.stop_containers).map_err(|causa| DbError::Consulta {
+                consulta: "codificación del valor inicial de `stop_containers`",
+                causa: sqlx::Error::Encode(Box::new(causa)),
+            })?;
+        sqlx::query("UPDATE backup_jobs SET stop_containers = ?1")
+            .bind(inicial)
+            .execute(&pool)
+            .await
+            .map_err(|causa| DbError::Consulta {
+                consulta: "siembra de `stop_containers` de la 0011",
+                causa,
+            })?;
+    }
 
     Ok(pool)
 }

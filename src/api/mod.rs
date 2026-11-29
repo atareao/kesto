@@ -1,6 +1,7 @@
 //! API HTTP de Kesto: el router de `/api/v1` y la partición de su superficie.
 
 pub mod auth;
+pub mod containers;
 pub mod error_sanitizer;
 pub mod events;
 pub mod executions;
@@ -160,6 +161,7 @@ pub fn api_router(state: AppState) -> Router {
                 .merge(repositories::router())
                 .merge(targets::router())
                 .merge(jobs::router())
+                .merge(containers::router())
                 .merge(executions::router())
                 // La gestión de credenciales de máquina: emite, lista y revoca tokens de API. Va
                 // en esta mitad —y no en el alcance de un token— porque **ningún token puede
@@ -196,6 +198,7 @@ pub fn api_router(state: AppState) -> Router {
             .merge(repositories::router())
             .merge(targets::router())
             .merge(jobs::router())
+            .merge(containers::router())
             .merge(executions::router())
             // La gestión de tokens **no** se monta aquí, y es la única excepción a que la
             // superficie de negocio quede abierta en este modo. Sin proveedor de identidad no

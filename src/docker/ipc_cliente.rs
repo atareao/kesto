@@ -8,6 +8,11 @@
 //! un canal. Un `select!` que cancele `read_exact` a mitad de un mensaje dejaría
 //! el socket desincronizado; aquí solo se cancelan recepciones de canal, que no
 //! pierden bytes.
+//!
+//! Bajo `cfg(test)` este módulo convive con el cliente de `bollard` y solo lo
+//! usan las pruebas del catálogo: lo que en producción son métodos usados aquí
+//! queda muerto en esa compilación, y eso no es un defecto.
+#![allow(dead_code)]
 
 use std::io;
 use std::time::Duration;
@@ -21,7 +26,7 @@ use crate::ipc::{
     enviar, recibir,
 };
 
-use super::{Canal, Error, Orden, Trozo};
+use super::{Canal, CausaDelMotor, Error, Orden, Trozo};
 
 /// Tamaño de cada trozo de `stdin` que viaja hacia el motor.
 const TROZO_DE_ENTRADA: usize = 8 * 1024;
@@ -78,6 +83,37 @@ impl Cliente {
         canal
             .enviar(&SolicitudMotor::DetenerContenedor {
                 nombre: contenedor.to_owned(),
+                target: None,
+                por_tarea: false,
+            })
+            .await?;
+        match canal.esperar(self.timeout).await? {
+            RespuestaMotor::Aceptado => Ok(()),
+            RespuestaMotor::Fallo {
+                clase,
+                mensaje,
+                status_code,
+            } => Err(self.del_fallo(clase, &mensaje, status_code, Some(contenedor), false)),
+            _ => Err(self.del_protocolo()),
+        }
+    }
+
+    /// Detiene un contenedor declarando el target de la copia, que el motor excluye.
+    ///
+    /// # Errors
+    ///
+    /// Los mismos que [`Self::stop_container`].
+    pub async fn stop_container_con_target(
+        &self,
+        contenedor: &str,
+        target: Option<&str>,
+    ) -> Result<(), Error> {
+        let mut canal = CanalCliente::abrir(&self.socket).await?;
+        canal
+            .enviar(&SolicitudMotor::DetenerContenedor {
+                nombre: contenedor.to_owned(),
+                target: target.map(ToOwned::to_owned),
+                por_tarea: true,
             })
             .await?;
         match canal.esperar(self.timeout).await? {
@@ -111,6 +147,26 @@ impl Cliente {
                 mensaje,
                 status_code,
             } => Err(self.del_fallo(clase, &mensaje, status_code, Some(contenedor), false)),
+            _ => Err(self.del_protocolo()),
+        }
+    }
+
+    /// Devuelve el catálogo de contenedores del daemon, incluidos los detenidos.
+    ///
+    /// # Errors
+    ///
+    /// Devuelve [`Error::MotorNoDisponible`] si el motor no responde, o el fallo
+    /// del daemon si no puede enumerar los contenedores.
+    pub async fn listar_contenedores(&self) -> Result<Vec<crate::ipc::ContenedorIpc>, Error> {
+        let mut canal = CanalCliente::abrir(&self.socket).await?;
+        canal.enviar(&SolicitudMotor::ListarContenedores).await?;
+        match canal.esperar(self.timeout).await? {
+            RespuestaMotor::Catalogo { contenedores } => Ok(contenedores),
+            RespuestaMotor::Fallo {
+                clase,
+                mensaje,
+                status_code,
+            } => Err(self.del_fallo(clase, &mensaje, status_code, None, false)),
             _ => Err(self.del_protocolo()),
         }
     }
@@ -348,7 +404,7 @@ impl Cliente {
                 },
                 None => Error::MotorNoContesta {
                     contenedor: contenedor.unwrap_or("").to_owned(),
-                    causa,
+                    causa: CausaDelMotor::Ipc(causa),
                 },
             },
             ClaseFallo::Inactividad => {
@@ -375,7 +431,7 @@ impl Cliente {
             },
             ClaseFallo::Motor | ClaseFallo::Protocolo => Error::MotorNoDisponible {
                 socket: self.socket.clone(),
-                causa,
+                causa: CausaDelMotor::Ipc(causa),
             },
         }
     }
@@ -474,7 +530,7 @@ fn del_socket_de(socket: &str, causa: ErrorIpc) -> Error {
         ErrorIpc::SocketInexistente { socket } => Error::SocketInexistente { socket },
         causa => Error::MotorNoDisponible {
             socket: socket.to_owned(),
-            causa,
+            causa: CausaDelMotor::Ipc(causa),
         },
     }
 }
@@ -482,11 +538,11 @@ fn del_socket_de(socket: &str, causa: ErrorIpc) -> Error {
 fn del_protocolo_de(socket: &str) -> Error {
     Error::MotorNoDisponible {
         socket: socket.to_owned(),
-        causa: ErrorIpc::DelMotor {
+        causa: CausaDelMotor::Ipc(ErrorIpc::DelMotor {
             clase: ClaseFallo::Protocolo,
             mensaje: String::from("respuesta fuera del contrato IPC"),
             status_code: None,
-        },
+        }),
     }
 }
 
