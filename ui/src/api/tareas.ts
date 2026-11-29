@@ -1,9 +1,10 @@
 import { peticion } from '../services/api/client'
+import { listaDe } from '../services/api/envelope'
 import type { AltaJob, EjecucionEncolada, Job } from '../services/api/types'
 
-/** `GET /api/v1/jobs`. */
-export function listarTareas(signal?: AbortSignal): Promise<Job[]> {
-  return peticion<Job[]>('/jobs', { signal })
+/** `GET /api/v1/jobs`: array plano o envoltura paginada de SEC-19. */
+export async function listarTareas(signal?: AbortSignal): Promise<Job[]> {
+  return listaDe<Job>(await peticion<unknown>('/jobs', { signal }), 'tareas')
 }
 
 /** `POST /api/v1/jobs` → `201` con la tarea creada. */

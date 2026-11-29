@@ -82,6 +82,32 @@ describe('pantalla de Ajustes', () => {
     unmount()
   })
 
+  it('muestra las targets con la envoltura paginada de SEC-19', async () => {
+    instalarFetchFalso(
+      manejadorCon({
+        'GET /api/v1/targets': () => ({
+          status: 200,
+          data: {
+            items: [TARGET_MARIADB, target({ id: 't2', name: 'web' })],
+            total: 2,
+            limit: 50,
+            offset: 0,
+            next_page: null,
+          },
+        }),
+      }),
+    )
+
+    const { unmount } = montar()
+
+    const tabla = await screen.findByRole('table', { name: 'Targets' })
+    expect(within(tabla).getByText('base')).toBeInTheDocument()
+    expect(within(tabla).getByText('web')).toBeInTheDocument()
+    expect(screen.queryByText('No se pudieron cargar los targets')).not.toBeInTheDocument()
+    expect(screen.queryByText('No hay targets configurados')).not.toBeInTheDocument()
+    unmount()
+  })
+
   it('muestra el error cuando /auth/session responde 500', async () => {
     instalarFetchFalso(
       manejadorCon({

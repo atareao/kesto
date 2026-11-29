@@ -1,9 +1,16 @@
 import { peticion } from '../services/api/client'
+import { listaDe } from '../services/api/envelope'
 import type { AltaRepository, Repository, SaludComprobada } from '../services/api/types'
 
-/** `GET /api/v1/repositories`: todos los repositorios, sin secretos. */
-export function listarRepositorios(signal?: AbortSignal): Promise<Repository[]> {
-  return peticion<Repository[]>('/repositories', { signal })
+/**
+ * `GET /api/v1/repositories`: todos los repositorios, sin secretos. La API
+ * publica una envoltura paginada; el panel recibe el array de sus `items`.
+ */
+export async function listarRepositorios(signal?: AbortSignal): Promise<Repository[]> {
+  return listaDe<Repository>(
+    await peticion<unknown>('/repositories', { signal }),
+    'repositorios',
+  )
 }
 
 /** `POST /api/v1/repositories` → `201` con el repositorio creado. */

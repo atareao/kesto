@@ -459,8 +459,8 @@ async fn alta_desde(
 /// `GET /api/v1/jobs` — el listado.
 ///
 /// Una tabla sin filas es un listado de cero elementos, **no** un recurso ausente: contesta `200`
-/// con un array vacío, no `404` y no un `data` nulo. Es el estado normal de un Kesto recién
-/// instalado, y el panel no tiene por qué tratarlo como un error.
+/// con `Data::Paginated` (`items` vacío, `total: 0`, `limit`/`offset` y `next_page: None`), no `404`
+/// ni un `data` nulo; el wrapper se describe en `src/api/response.rs:98-108`.
 pub async fn listado(
     State(state): State<AppState>,
     Query(consulta): Query<ConsultaDelCable>,
