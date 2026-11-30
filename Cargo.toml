@@ -53,7 +53,7 @@ zeroize = "1.9.1"
 # local Cargo cache, and a dependency that forces a network fetch would break the
 # premise that this repository compiles with no connection. Check this note
 # before reaching for them.
-jsonwebtoken = { version = "11.1.0", default-features = false, features = ["rust_crypto", "use_pem"] }
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 # `rustls-tls` (not the TLS default) keeps native-tls/OpenSSL out of the build and
 # is what the spec asks for; `json` is needed for discovery, the code exchange and
 # the JWKS. Note: reqwest 0.13.x renamed `rustls-tls` away and defaults to a
