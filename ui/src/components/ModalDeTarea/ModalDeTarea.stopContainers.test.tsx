@@ -62,6 +62,10 @@ async function seleccionarContenedor(usuario: Usuario, nombre: string) {
   await usuario.click(await screen.findByTitle(nombre))
 }
 
+async function abrir(usuario: Usuario, pestana: string) {
+  await usuario.click(screen.getByRole('tab', { name: pestana }))
+}
+
 beforeEach(() => {
   vi.mocked(listarContenedores).mockReset()
   vi.mocked(listarContenedores).mockResolvedValue(CATALOGO)
@@ -139,6 +143,8 @@ describe('ModalDeTarea — contenedores a parar', () => {
     await elegir(usuario, 'Target', 'gitea-db')
     await elegir(usuario, 'Repositorio', 's3')
     await seleccionarContenedor(usuario, 'gitea')
+    // Se guarda desde otra pestaña: el error tiene que traer la pestaña del campo.
+    await abrir(usuario, 'Cron')
     await usuario.click(screen.getByRole('button', { name: 'Guardar' }))
 
     const campo = screen
@@ -169,6 +175,7 @@ describe('ModalDeTarea — contenedores a parar', () => {
     await elegir(usuario, 'Target', 'gitea-db')
     await elegir(usuario, 'Repositorio', 's3')
     await seleccionarContenedor(usuario, 'gitea')
+    await abrir(usuario, 'Cron')
     await usuario.click(screen.getByRole('button', { name: 'Guardar' }))
 
     const campo = screen
