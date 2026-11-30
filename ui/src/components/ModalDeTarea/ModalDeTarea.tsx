@@ -1,7 +1,7 @@
 import { useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react'
 import type { Ref } from 'react'
-import { Alert, Button, Form, Input, InputNumber, Modal, Select, Space, Switch } from 'antd'
-import type { FormInstance } from 'antd'
+import { Alert, Button, Form, Input, InputNumber, Modal, Select, Space, Switch, Tabs } from 'antd'
+import type { FormInstance, TabsProps } from 'antd'
 import { ErrorDeApi } from '../../services/api/envelope'
 import type { AltaJob, Contenedor, Job, Repository, Target } from '../../services/api/types'
 import { mensajeDeError } from '../../services/errores'
@@ -35,6 +35,29 @@ export interface PropsDeModalDeTarea {
   repositorios: readonly Repository[]
   onCerrar: () => void
   onGuardado: (tarea: Job) => void
+}
+
+/** Pestañas del formulario; la primera es la que se abre al entrar. */
+type PestanaDeTarea = 'general' | 'cron' | 'persistencia'
+const PESTANA_POR_DEFECTO: PestanaDeTarea = 'general'
+
+/**
+ * Un único plano campo → pestaña: lo usan los errores locales y los del API
+ * para mostrar el mensaje donde el operador puede verlo y corregirlo.
+ */
+const PESTANA_POR_CAMPO: Readonly<Record<string, PestanaDeTarea>> = {
+  target_id: 'general',
+  repository_id: 'general',
+  stop_containers: 'general',
+  cron_expression: 'cron',
+  keep_daily: 'persistencia',
+  keep_weekly: 'persistencia',
+  keep_monthly: 'persistencia',
+}
+
+/** Solo los campos del formulario pueden recibir un error en su `Form.Item`. */
+function esCampoDeTarea(campo: string): campo is keyof ValoresDeTarea {
+  return Object.prototype.hasOwnProperty.call(PESTANA_POR_CAMPO, campo)
 }
 
 /** Valores de un alta: todos los días a las 03:00 y retención 7/4/6. */
@@ -94,6 +117,30 @@ function campoCitado(mensaje: string): string | null {
   return cita?.[1] ?? null
 }
 
+/**
+ * Campo inválido cuya pestaña conviene abrir, o `null` si ninguno tiene
+ * pestaña. Ante varios errores se prefiere el de una pestaña distinta de la
+ * activa —que sería invisible— y, si todos están en la activa, el primero.
+ * `name` y `enabled` viven en la cabecera y no tienen pestaña: no cuentan.
+ */
+function primerCampoInvalido(error: unknown, pestanaActiva: PestanaDeTarea): string | null {
+  if (typeof error !== 'object' || error === null || !('errorFields' in error)) return null
+  const campos = (error as { errorFields?: unknown }).errorFields
+  if (!Array.isArray(campos)) return null
+  const nombres: string[] = []
+  for (const campo of campos) {
+    if (typeof campo !== 'object' || campo === null || !('name' in campo)) continue
+    const nombre = (campo as { name?: unknown }).name
+    if (Array.isArray(nombre) && typeof nombre[0] === 'string') nombres.push(nombre[0])
+  }
+  const conPestana = nombres.filter(esCampoDeTarea)
+  return (
+    conPestana.find((nombre) => PESTANA_POR_CAMPO[nombre] !== pestanaActiva) ??
+    conPestana[0] ??
+    null
+  )
+}
+
 interface PropsDelFormularioDeTarea {
   tarea: Job | null
   targets: readonly Target[]
@@ -103,6 +150,8 @@ interface PropsDelFormularioDeTarea {
   errorDelCatalogo: boolean
   onReintentar: () => void
   formulario: Ref<FormInstance<ValoresDeTarea>>
+  pestanaActiva: PestanaDeTarea
+  onCambiarPestana: (pestana: PestanaDeTarea) => void
 }
 
 /**
@@ -121,6 +170,8 @@ function FormularioDeTarea({
   errorDelCatalogo,
   onReintentar,
   formulario,
+  pestanaActiva,
+  onCambiarPestana,
 }: PropsDelFormularioDeTarea) {
   const [form] = Form.useForm<ValoresDeTarea>()
   useImperativeHandle(formulario, () => form, [form])
@@ -154,6 +205,96 @@ function FormularioDeTarea({
       stop_containers: seleccionados.filter((nombre) => nombre !== contenedorDelTarget),
     })
   }, [contenedorDelTarget, form])
+
+  const items: TabsProps['items'] = [
+    {
+      key: 'general',
+      label: 'Información general',
+      // Montar todos los paneles mantiene registradas sus reglas incluso
+      // si el operador nunca visita una pestaña antes de guardar.
+      forceRender: true,
+      children: (
+        <>
+          <Form.Item
+            label="Target"
+            name="target_id"
+            rules={[{ required: true, message: 'Elige un target.' }]}
+          >
+            <Select
+              placeholder="Elige un target"
+              options={targets.map((target) => ({ value: target.id, label: target.name }))}
+            />
+          </Form.Item>
+
+          <Form.Item
+            label="Repositorio"
+            name="repository_id"
+            rules={[{ required: true, message: 'Elige un repositorio.' }]}
+          >
+            <Select
+              placeholder="Elige un repositorio"
+              options={repositorios.map((repositorio) => ({
+                value: repositorio.id,
+                label: repositorio.name,
+              }))}
+            />
+          </Form.Item>
+
+          <Form.Item
+            label="Contenedores a parar"
+            name="stop_containers"
+            extra="Solo contenedores en marcha. Se excluyen el target y la infraestructura de Kesto."
+          >
+            <Select
+              mode="multiple"
+              allowClear
+              showSearch
+              placeholder="Elige contenedores a parar"
+              loading={catalogoCargando}
+              notFoundContent={
+                errorDelCatalogo
+                  ? 'No se pudo cargar el catálogo de contenedores.'
+                  : 'No hay contenedores disponibles.'
+              }
+              options={opciones}
+            />
+          </Form.Item>
+        </>
+      ),
+    },
+    {
+      key: 'cron',
+      label: 'Cron',
+      forceRender: true,
+      children: (
+        <Form.Item
+          label="Expresión cron"
+          name="cron_expression"
+          rules={[{ required: true, message: 'Escribe una expresión cron.' }]}
+        >
+          <GeneradorCron />
+        </Form.Item>
+      ),
+    },
+    {
+      key: 'persistencia',
+      label: 'Persistencia',
+      forceRender: true,
+      children: (
+        <Space size="middle" wrap>
+          <Form.Item label="Diarias" name="keep_daily">
+            <InputNumber min={0} precision={0} />
+          </Form.Item>
+          <Form.Item label="Semanales" name="keep_weekly">
+            <InputNumber min={0} precision={0} />
+          </Form.Item>
+          <Form.Item label="Mensuales" name="keep_monthly">
+            <InputNumber min={0} precision={0} />
+          </Form.Item>
+        </Space>
+      ),
+    },
+  ]
 
   return (
     <Form
@@ -189,70 +330,11 @@ function FormularioDeTarea({
         <Input allowClear maxLength={120} />
       </Form.Item>
 
-      <Form.Item
-        label="Target"
-        name="target_id"
-        rules={[{ required: true, message: 'Elige un target.' }]}
-      >
-        <Select
-          placeholder="Elige un target"
-          options={targets.map((target) => ({ value: target.id, label: target.name }))}
-        />
-      </Form.Item>
-
-      <Form.Item
-        label="Repositorio"
-        name="repository_id"
-        rules={[{ required: true, message: 'Elige un repositorio.' }]}
-      >
-        <Select
-          placeholder="Elige un repositorio"
-          options={repositorios.map((repositorio) => ({
-            value: repositorio.id,
-            label: repositorio.name,
-          }))}
-        />
-      </Form.Item>
-
-      <Form.Item
-        label="Contenedores a parar"
-        name="stop_containers"
-        extra="Solo contenedores en marcha. Se excluyen el target y la infraestructura de Kesto."
-      >
-        <Select
-          mode="multiple"
-          allowClear
-          showSearch
-          placeholder="Elige contenedores a parar"
-          loading={catalogoCargando}
-          notFoundContent={
-            errorDelCatalogo
-              ? 'No se pudo cargar el catálogo de contenedores.'
-              : 'No hay contenedores disponibles.'
-          }
-          options={opciones}
-        />
-      </Form.Item>
-
-      <Form.Item
-        label="Expresión cron"
-        name="cron_expression"
-        rules={[{ required: true, message: 'Escribe una expresión cron.' }]}
-      >
-        <GeneradorCron />
-      </Form.Item>
-
-      <Space size="middle" wrap>
-        <Form.Item label="Diarias" name="keep_daily">
-          <InputNumber min={0} precision={0} />
-        </Form.Item>
-        <Form.Item label="Semanales" name="keep_weekly">
-          <InputNumber min={0} precision={0} />
-        </Form.Item>
-        <Form.Item label="Mensuales" name="keep_monthly">
-          <InputNumber min={0} precision={0} />
-        </Form.Item>
-      </Space>
+      <Tabs
+        activeKey={pestanaActiva}
+        onChange={(clave) => onCambiarPestana(clave as PestanaDeTarea)}
+        items={items}
+      />
 
       <Form.Item label="Activa" name="enabled" valuePropName="checked">
         <Switch />
@@ -287,13 +369,30 @@ export function ModalDeTarea({
 }: PropsDeModalDeTarea) {
   const formularioRef = useRef<FormInstance<ValoresDeTarea>>(null)
   const [errorGeneral, setErrorGeneral] = useState<string | null>(null)
+  const [pestanaActiva, setPestanaActiva] = useState<PestanaDeTarea>(PESTANA_POR_DEFECTO)
   const crear = useCrearTarea()
   const actualizar = useActualizarTarea()
   const catalogo = useContenedores(abierto)
   const guardando = crear.isPending || actualizar.isPending
 
+  const activarPestanaDelCampo = (campo: string | null) => {
+    if (campo === null) return
+    const pestana = PESTANA_POR_CAMPO[campo]
+    if (pestana !== undefined) setPestanaActiva(pestana)
+  }
+
+  const mostrarErrorEnCampo = (
+    form: FormInstance<ValoresDeTarea>,
+    campo: keyof ValoresDeTarea,
+    mensaje: string,
+  ) => {
+    form.setFields([{ name: campo, errors: [mensaje] }])
+    activarPestanaDelCampo(campo)
+  }
+
   const cerrar = () => {
     setErrorGeneral(null)
+    setPestanaActiva(PESTANA_POR_DEFECTO)
     onCerrar()
   }
 
@@ -311,27 +410,26 @@ export function ModalDeTarea({
     let valores: ValoresDeTarea
     try {
       valores = await form.validateFields()
-    } catch {
+    } catch (error) {
+      activarPestanaDelCampo(primerCampoInvalido(error, pestanaActiva))
       return
     }
 
     if (catalogo.isError) {
-      form.setFields([
-        {
-          name: 'stop_containers',
-          errors: ['No se pudo cargar el catálogo de contenedores; reintenta antes de guardar.'],
-        },
-      ])
+      mostrarErrorEnCampo(
+        form,
+        'stop_containers',
+        'No se pudo cargar el catálogo de contenedores; reintenta antes de guardar.',
+      )
       return
     }
 
     if (valores.keep_daily === 0 && valores.keep_weekly === 0 && valores.keep_monthly === 0) {
-      form.setFields([
-        {
-          name: 'keep_daily',
-          errors: ['Al menos una regla de retención tiene que conservar algo.'],
-        },
-      ])
+      mostrarErrorEnCampo(
+        form,
+        'keep_daily',
+        'Al menos una regla de retención tiene que conservar algo.',
+      )
       return
     }
 
@@ -343,6 +441,7 @@ export function ModalDeTarea({
           ? await crear.mutateAsync(cuerpo)
           : await actualizar.mutateAsync({ id: tarea.id, cuerpo })
 
+      setPestanaActiva(PESTANA_POR_DEFECTO)
       onGuardado(guardada)
       onCerrar()
     } catch (error) {
@@ -355,18 +454,16 @@ export function ModalDeTarea({
         // mensaje que mencionara la palabra de pasada.
         const campo = campoCitado(error.message)
 
+        // `name` va en la cabecera; el resto de campos citados se reparten por
+        // su pestaña con el mismo plano que los errores locales. Un mensaje que
+        // no nombra un campo conocido sigue yendo al aviso general.
         if (error.status === 409 || campo === 'name') {
-          form.setFields([{ name: 'name', errors: [error.message] }])
+          mostrarErrorEnCampo(form, 'name', error.message)
           return
         }
 
-        if (campo === 'cron_expression') {
-          form.setFields([{ name: 'cron_expression', errors: [error.message] }])
-          return
-        }
-
-        if (campo === 'stop_containers') {
-          form.setFields([{ name: 'stop_containers', errors: [error.message] }])
+        if (campo !== null && esCampoDeTarea(campo)) {
+          mostrarErrorEnCampo(form, campo, error.message)
           return
         }
       }
@@ -405,6 +502,8 @@ export function ModalDeTarea({
         errorDelCatalogo={catalogo.isError}
         onReintentar={reintentarCatalogo}
         formulario={formularioRef}
+        pestanaActiva={pestanaActiva}
+        onCambiarPestana={setPestanaActiva}
       />
     </Modal>
   )

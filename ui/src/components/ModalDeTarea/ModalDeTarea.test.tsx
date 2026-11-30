@@ -14,6 +14,14 @@ type Usuario = ReturnType<typeof userEvent.setup>
 const TARGETS = [target({ id: 't1', name: 'web' })]
 const REPOSITORIOS = [repositorio({ id: 'r1', name: 's3' })]
 
+const GENERAL = 'Información general'
+const CRON = 'Cron'
+const PERSISTENCIA = 'Persistencia'
+
+async function abrir(usuario: Usuario, pestana: string) {
+  await usuario.click(screen.getByRole('tab', { name: pestana }))
+}
+
 /**
  * Arnés que reproduce el ciclo real de la pantalla de Tareas: abrir edición de
  * una fila, cerrar y abrir la de otra. La instancia de `ModalDeTarea` no se
@@ -139,12 +147,14 @@ describe('ModalDeTarea', () => {
     montar({ tareaEditada: tarea({ id: 'j1', target_id: 't1', repository_id: 'r1' }) })
 
     await screen.findByRole('dialog')
+    await abrir(usuario, PERSISTENCIA)
     for (const etiqueta of ['Diarias', 'Semanales', 'Mensuales']) {
       const campo = screen.getByRole('spinbutton', { name: etiqueta })
       await usuario.clear(campo)
       await usuario.type(campo, '0')
     }
 
+    await abrir(usuario, GENERAL)
     await usuario.click(screen.getByRole('button', { name: 'Guardar' }))
 
     expect(
@@ -177,6 +187,7 @@ describe('ModalDeTarea', () => {
     await usuario.click(screen.getByRole('button', { name: 'Guardar' }))
 
     expect(await screen.findByText(/no es una expresión cron válida/i)).toBeInTheDocument()
+    await abrir(usuario, CRON)
     // El rechazo del cron se señala en el cron, no en el nombre.
     const itemNombre = screen.getByRole('textbox', { name: 'Nombre' }).closest('.ant-form-item')
     expect(
@@ -187,7 +198,7 @@ describe('ModalDeTarea', () => {
     expect(onGuardado).not.toHaveBeenCalled()
   })
 
-  it('un 400 que solo menciona «name» de pasada no se señala como el campo «Nombre»', async () => {
+  it('un 400 que cita `repository_id` lo asocia al campo y activa «Información general»', async () => {
     const usuario = userEvent.setup()
     // El mensaje menciona la palabra «name», pero el campo que cita —el que va
     // entre backticks— es otro: no puede repartirse al campo «Nombre».
@@ -206,16 +217,56 @@ describe('ModalDeTarea', () => {
     await usuario.type(screen.getByRole('textbox', { name: 'Nombre' }), 'copia nocturna')
     await elegir(usuario, 'Target', 'web')
     await elegir(usuario, 'Repositorio', 's3')
+    await abrir(usuario, CRON)
     await usuario.click(screen.getByRole('button', { name: 'Guardar' }))
 
-    // Cae al aviso general del modal, no al campo «Nombre».
-    expect(await screen.findByText(mensaje)).toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: /Información general/ })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    )
+    const itemRepositorio = screen
+      .getByRole('combobox', { name: 'Repositorio' })
+      .closest('.ant-form-item') as HTMLElement
+    expect(await within(itemRepositorio).findByText(/repository_id/)).toBeInTheDocument()
     const itemNombre = screen
       .getByRole('textbox', { name: 'Nombre' })
       .closest('.ant-form-item') as HTMLElement
     expect(within(itemNombre).queryByText(/repository_id/)).not.toBeInTheDocument()
+    // El nombre y la selección siguen ahí: el operador corrige sin volver a empezar.
+    expect(screen.getByRole('textbox', { name: 'Nombre' })).toHaveValue('copia nocturna')
+    expect(screen.getByRole('combobox', { name: 'Target' })).toBeInTheDocument()
     expect(onGuardado).not.toHaveBeenCalled()
     expect(screen.getByRole('dialog')).toBeInTheDocument()
+  })
+
+  it('un 400 que nombra `target_id` lo asocia al campo desde «Cron»', async () => {
+    const usuario = userEvent.setup()
+    instalarFetchFalso(({ ruta, method }) =>
+      ruta === '/api/v1/jobs' && method === 'POST'
+        ? { status: 400, message: 'el campo `target_id` no existe' }
+        : (() => {
+            throw new Error(`ruta inesperada: ${method} ${ruta}`)
+          })(),
+    )
+
+    montar()
+
+    await screen.findByRole('dialog')
+    await usuario.type(screen.getByRole('textbox', { name: 'Nombre' }), 'copia nocturna')
+    await elegir(usuario, 'Target', 'web')
+    await elegir(usuario, 'Repositorio', 's3')
+    await abrir(usuario, CRON)
+    await usuario.click(screen.getByRole('button', { name: 'Guardar' }))
+
+    expect(screen.getByRole('tab', { name: /Información general/ })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    )
+    const itemTarget = screen
+      .getByRole('combobox', { name: 'Target' })
+      .closest('.ant-form-item') as HTMLElement
+    expect(await within(itemTarget).findByText(/target_id/)).toBeInTheDocument()
+    expect(screen.getByRole('textbox', { name: 'Nombre' })).toHaveValue('copia nocturna')
   })
 
   it('un 400 que nombra `name` se señala en el campo «Nombre», no en el cron', async () => {
@@ -241,6 +292,7 @@ describe('ModalDeTarea', () => {
       .closest('.ant-form-item') as HTMLElement
     expect(await within(itemNombre).findByText(/falta el nombre/i)).toBeInTheDocument()
 
+    await abrir(usuario, CRON)
     const itemCron = screen
       .getByRole('textbox', { name: 'Expresión cron' })
       .closest('.ant-form-item') as HTMLElement
@@ -298,9 +350,12 @@ describe('ModalDeTarea', () => {
     montar({ tareaEditada: original })
 
     await screen.findByRole('dialog')
+    await abrir(usuario, CRON)
     expect(screen.getByRole('textbox', { name: 'Expresión cron' })).toHaveValue('5 4 3 * * *')
+    await abrir(usuario, PERSISTENCIA)
     expect(screen.getByRole('spinbutton', { name: 'Diarias' })).toHaveValue('1')
 
+    await abrir(usuario, GENERAL)
     await usuario.click(screen.getByRole('button', { name: 'Guardar' }))
 
     await waitFor(() => expect(fetch.a('/api/v1/jobs/j7')).toHaveLength(1))
@@ -332,15 +387,20 @@ describe('ModalDeTarea', () => {
 
     // Editar la fila 1: se cambia un campo para que el estado quede "sucio".
     await usuario.click(screen.getByRole('button', { name: 'Editar j1' }))
+    await abrir(usuario, CRON)
     const cron1 = await screen.findByRole('textbox', { name: 'Expresión cron' })
     await usuario.clear(cron1)
     await usuario.type(cron1, '9 9 9 * * *')
 
-    // Cerrar y abrir la edición de la fila 2.
+    // Cerrar y abrir la edición de la fila 2: el formulario arranca en la
+    // pestaña por defecto, sin arrastrar la pestaña de la fila anterior.
     await usuario.click(screen.getByRole('button', { name: 'Cancelar' }))
     await usuario.click(screen.getByRole('button', { name: 'Editar j2' }))
+    expect(screen.getByRole('tab', { name: GENERAL })).toHaveAttribute('aria-selected', 'true')
+    await abrir(usuario, CRON)
 
     expect(await screen.findByRole('textbox', { name: 'Expresión cron' })).toHaveValue('2 2 2 * * *')
+    await abrir(usuario, PERSISTENCIA)
     expect(screen.getByRole('spinbutton', { name: 'Diarias' })).toHaveValue('2')
   })
 
