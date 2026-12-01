@@ -92,7 +92,8 @@ pub fn issue(secret: &SecretString, sub: String, email: String) -> Result<String
     let cabecera = Header::new(Algorithm::HS256);
     // La clave entra por el tipo que redacta y solo sale por `expose`, en el
     // único sitio donde hace falta: firmar.
-    let clave = EncodingKey::from_secret(secret.expose().as_bytes());
+    let clave =
+        EncodingKey::from_secret(secret.expose().as_bytes()).expect("clave de firma inválida");
 
     encode(&cabecera, &claims, &clave).map_err(|error| {
         tracing::error!(%error, "no se pudo firmar el JWT de sesión");
@@ -124,7 +125,8 @@ pub fn verify(secret: &SecretString, token: &str) -> Result<Claims, AppError> {
     // es **alargar la vida de una sesión ya caducada**.
     validacion.leeway = 0;
 
-    let clave = DecodingKey::from_secret(secret.expose().as_bytes());
+    let clave =
+        DecodingKey::from_secret(secret.expose().as_bytes()).expect("clave de firma inválida");
 
     decode::<Claims>(token, &clave, &validacion)
         .map(|datos| datos.claims)
@@ -227,7 +229,8 @@ mod tests {
         jsonwebtoken::encode(
             &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
             &claims,
-            &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
+            &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes())
+                .expect("clave de prueba inválida"),
         )
         .expect("el token de prueba debe poder firmarse")
     }
@@ -262,7 +265,8 @@ mod tests {
         jsonwebtoken::encode(
             &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
             claims,
-            &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
+            &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes())
+                .expect("clave de prueba inválida"),
         )
         .expect("el payload de prueba debe poder firmarse")
     }

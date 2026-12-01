@@ -1,0 +1,8 @@
+schema: spec-driven
+created: 2026-11-30
+goal: "Detectar errores de SQL dentro de una sección PostgreSQL durante la
+  restauración: hoy psql sale con código 0 ante un error de SQL (falta
+  ON_ERROR_STOP), de modo que una restauración con datos a medias se marca como
+  success. Hay que decidir la semántica del CREATE DATABASE cuando la base ya
+  existe (pg_dumpall lo emite antes del primer \\connect) y aplicar la
+  corrección con verificación de precondición."

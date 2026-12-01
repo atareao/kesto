@@ -1177,7 +1177,14 @@ async fn ejecutar_por_secciones(
         }
 
         // La orden de esta sección: la plantilla con la base en curso añadida como valor de `-d`.
-        let orden = orden_de_una_seccion(&plantilla, base);
+        let mut orden = orden_de_una_seccion(&plantilla, base);
+
+        // ON_ERROR_STOP: las secciones de base (tras la primera, que va a `base_inicial`) deben
+        // fallar ante cualquier error de SQL, para no dar por buena una restauración a medias. La
+        // primera sección (de globals, antes del primer `\connect`) se ejecuta sin ON_ERROR_STOP.
+        if base_del_volcado {
+            orden.cmd.push("-v ON_ERROR_STOP=1".to_string());
+        }
 
         // La sección, como [`AsyncRead`]: entrega la guarda `\restrict` delante, después el
         // contenido de la sección, y termina en la frontera siguiente —que **no** entrega— o en el
@@ -3779,4 +3786,122 @@ chmod +x /tmp/cliente\n";
             );
         }
     }
+
+    /// Guion de doble que captura **todos** los argumentos para verificar la inyección de
+    /// `-v ON_ERROR_STOP=1`.
+    const GUION_DEL_DOBLE_CON_ARGS: &str = r#"cat > /tmp/cliente <<'KESTO'
+#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo 'psql (PostgreSQL) 18.6'
+  exit 0
+fi
+# El primer argumento tras el nombre del script es la base (el `orden_de_una_seccion`
+# la añade al final de la plantilla, y `-v ON_ERROR_STOP=1` va detrás).
+base="$1"
+echo "$@" > /tmp/args
+echo "sección para base: $base" > "/tmp/seccion-$base"
+if [ "$base" = "mala" ]; then
+  echo "error SQL en sección mala" >&2
+  exit 3
+fi
+KESTO
+chmod +x /tmp/cliente
+"#;
+
+    /// Reparto con el doble que captura todos los argumentos.
+    fn reparto_de_args(base_inicial: &str) -> Reparto {
+        Reparto::PorSeccionesDePostgres {
+            plantilla: Orden {
+                cmd: vec!["/tmp/cliente".to_owned()],
+                env: Vec::new(),
+            },
+            base_inicial: base_inicial.to_owned(),
+        }
+    }
+
+    /// **RED: `-v ON_ERROR_STOP=1` se inyecta en las secciones de base (no en globals).**
+    ///
+    /// Con un volcado de tres secciones (globals + dos bases), el doble de cliente captura
+    /// los argumentos que recibe. La primera invocación (globals) NO debe llevar `-v ON_ERROR_STOP=1`.
+    /// Las dos siguientes (bases) SÍ deben llevarlo.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requiere un motor de contenedores, y el CI no levanta ninguno: se ejecuta con cargo test -- --ignored"]
+    async fn on_error_stop_se_inyecta_en_secciones_de_base() {
+        let cliente = cliente_del_motor().expect("hace falta un socket de Docker o Podman");
+        let contenedor =
+            ContenedorDePrueba::nuevo("on_error_stop_se_inyecta_en_secciones_de_base").await;
+        texto_de_una_orden(&cliente, contenedor.nombre(), GUION_DEL_DOBLE_CON_ARGS).await;
+
+        // Volcado: sección globals + dos bases
+        let volcado = b"CREATE ROLE roleglobal;\n\\connect base1\nCREATE TABLE t1 (x int);\n\\connect base2\nCREATE TABLE t2 (y int);\n".to_vec();
+        let TunelDeRestauracion { escritor, lector } = tunel_de_restauracion("volcado.sql", 4);
+        let hilo = alimentar_el_tunel(escritor, volcado);
+
+        let codigo = ejecutar_las_ordenes(
+            &cliente,
+            contenedor.nombre(),
+            &[],
+            reparto_de_args("postgres"),
+            None,
+            lector,
+            INACTIVIDAD_DE_PRUEBA,
+        )
+        .await
+        .expect("la restauración debe completar sin error de SQL");
+
+        assert_eq!(codigo, 0, "el reparto entero sale con cero");
+
+        // Leemos los args de la última invocación (el doble sobrescribe /tmp/args cada vez)
+        let args_ultima = texto_de_una_orden(&cliente, contenedor.nombre(), "cat /tmp/args").await;
+        assert!(
+            args_ultima.contains("-v ON_ERROR_STOP=1"),
+            "la última sección (base2) debería recibir -v ON_ERROR_STOP=1: {args_ultima}"
+        );
+
+        hilo.join().expect("el hilo del volcado no se puede caer");
+        contenedor.retirar().await;
+    }
+
+    /// **RED: Un error de SQL dentro de una sección con ON_ERROR_STOP=1 hace fallar la restauración.**
+    ///
+    /// Usamos el doble que falla con exit=3 en base 'mala'. Con ON_ERROR_STOP inyectado,
+    /// el error se detecta y la restauración falla.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requiere un motor de contenedores, y el CI no levanta ninguno: se ejecuta con cargo test -- --ignored"]
+    async fn on_error_stop_detecta_error_sql_en_seccion() {
+        let cliente = cliente_del_motor().expect("hace falta un socket de Docker o Podman");
+        let contenedor =
+            ContenedorDePrueba::nuevo("on_error_stop_detecta_error_sql_en_seccion").await;
+        texto_de_una_orden(&cliente, contenedor.nombre(), GUION_DEL_DOBLE_CON_ARGS).await;
+
+        // Volcado: globals ok + base 'mala' que falla con exit=3
+        let volcado = b"CREATE ROLE roleglobal;\n\\connect mala\nCREATE TABLE t (x int);\n".to_vec();
+        let TunelDeRestauracion { escritor, lector } = tunel_de_restauracion("volcado.sql", 4);
+        let hilo = alimentar_el_tunel(escritor, volcado);
+
+        let desenlace = ejecutar_las_ordenes(
+            &cliente,
+            contenedor.nombre(),
+            &[],
+            reparto_de_args("postgres"),
+            None,
+            lector,
+            INACTIVIDAD_DE_PRUEBA,
+        )
+        .await;
+
+        match desenlace {
+            Err(ErrorDelMotor::Restauracion { motivo }) => assert!(
+                motivo.contains('3') && motivo.contains("error SQL en sección mala"),
+                "el motivo debe llevar el código de salida y el error: {motivo}"
+            ),
+            otro => {
+                panic!("con ON_ERROR_STOP=1, un error SQL debe fallar la restauración: {otro:?}")
+            }
+        }
+
+        hilo.join().expect("el hilo del volcado no se puede caer");
+        contenedor.retirar().await;
+    }
+
 }

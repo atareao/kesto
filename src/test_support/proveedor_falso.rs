@@ -262,7 +262,8 @@ impl ProveedorFalso {
             issuer,
             clave,
             clave_no_publicada,
-            clave_confusa: EncodingKey::from_secret(&clave_publica),
+            clave_confusa: EncodingKey::from_secret(&clave_publica)
+                .expect("clave pública inválida"),
             token_actual,
             token_error,
             ultimo_cuerpo_del_canje,
