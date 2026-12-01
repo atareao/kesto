@@ -203,8 +203,8 @@ describe('tipos del cable', () => {
       target_name: 'web',
       target_type: 'directory',
     }
-    const health: Health = { version: '0.1.0', auth_mode: 'disabled' }
-    const sesion: Sesion = { sub: 'u', email: 'u@example.org' }
+    const health: Health = { auth_mode: 'disabled' }
+    const sesion: Sesion = { sub: 'u', email: 'u@example.org', version: '0.1.0' }
     const evento: EventoDeEjecucion = {
       execution_id: 'e',
       job_id: 'j',

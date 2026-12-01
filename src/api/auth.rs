@@ -307,12 +307,16 @@ fn exp_de_la_revocacion() -> u64 {
 pub async fn session(Extension(identidad): Extension<SessionIdentity>) -> ApiResponse {
     // La identidad entra por las *extensions* que dejó el *gate*: aquí no se
     // lee la cookie ni se verifica el JWT otra vez, y el token no se devuelve.
+    // La versión del binario viaja por este canal autenticado: desde SEC-21
+    // `GET /api/v1/health` no la publica, así que este es el único sitio donde
+    // el panel la consulta.
     ApiResponse::new(
         StatusCode::OK,
         "sesión en vigor",
         Data::Some(serde_json::json!({
             "sub": identidad.sub,
             "email": identidad.email,
+            "version": env!("CARGO_PKG_VERSION"),
         })),
     )
 }

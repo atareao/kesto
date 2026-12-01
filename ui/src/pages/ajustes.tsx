@@ -64,8 +64,9 @@ function credencialesDelRepositorio(repositorio: Repository): string {
 /**
  * Ajustes (§6): salud del despliegue y gestión de targets y repositorios.
  *
- * La salud enseña la versión; el modo de autenticación se deriva de la
- * respuesta de `/auth/session`, no de `/health`. El CRUD de targets y
+ * La versión y el modo de autenticación llegan de la sesión (`/auth/session`);
+ * la salud ya no los publica (SEC-21): en modo `disabled` no hay sesión y la
+ * versión se enseña como «—». El CRUD de targets y
  * repositorios va en modales; los secretos se escriben con `Input.Password` y **nunca** se pintan al leer: lo único que una
  * lectura dice es si existen.
  */
@@ -73,6 +74,7 @@ export default function Ajustes() {
   const salud = useSalud()
   const {
     modo: modoDeAutenticacion,
+    sesion,
     error: errorDeSesion,
     refrescar: refrescarSesion,
   } = useSesion()
@@ -291,7 +293,7 @@ export default function Ajustes() {
         <Cargando />
       ) : (
         <Descriptions bordered size="small" column={2}>
-          <Descriptions.Item label="Versión">{salud.data.version}</Descriptions.Item>
+          <Descriptions.Item label="Versión">{sesion?.version ?? '—'}</Descriptions.Item>
           <Descriptions.Item label="Autenticación">{modo}</Descriptions.Item>
         </Descriptions>
       )}
