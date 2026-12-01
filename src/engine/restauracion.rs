@@ -3787,8 +3787,8 @@ chmod +x /tmp/cliente\n";
         }
     }
 
-    /// Guion de doble que captura **todos** los argumentos para verificar la inyección de
-    /// `-v ON_ERROR_STOP=1`.
+    /// Guion de doble que captura **todos** los argumentos —uno por línea— para verificar la
+    /// inyección de `-v` y `ON_ERROR_STOP=1` como argv separado.
     const GUION_DEL_DOBLE_CON_ARGS: &str = r#"cat > /tmp/cliente <<'KESTO'
 #!/bin/sh
 if [ "$1" = "--version" ]; then
@@ -3796,9 +3796,10 @@ if [ "$1" = "--version" ]; then
   exit 0
 fi
 # El primer argumento tras el nombre del script es la base (el `orden_de_una_seccion`
-# la añade al final de la plantilla, y `-v ON_ERROR_STOP=1` va detrás).
+# la añade al final de la plantilla, y el flag de ON_ERROR_STOP va detrás). Los args se
+# registran uno por línea, para poder exigir fronteras de argv exactas en la aserción.
 base="$1"
-echo "$@" > /tmp/args
+printf '%s\n' "$@" > /tmp/args
 echo "sección para base: $base" > "/tmp/seccion-$base"
 if [ "$base" = "mala" ]; then
   echo "error SQL en sección mala" >&2
@@ -3819,11 +3820,13 @@ chmod +x /tmp/cliente
         }
     }
 
-    /// **RED: `-v ON_ERROR_STOP=1` se inyecta en las secciones de base (no en globals).**
+    /// **RED: `-v` y `ON_ERROR_STOP=1` se inyectan como argv separado en las secciones de base.**
     ///
     /// Con un volcado de tres secciones (globals + dos bases), el doble de cliente captura
-    /// los argumentos que recibe. La primera invocación (globals) NO debe llevar `-v ON_ERROR_STOP=1`.
-    /// Las dos siguientes (bases) SÍ deben llevarlo.
+    /// los argumentos que recibe, uno por línea. La última invocación (base2) debe recibir
+    /// `-v` y `ON_ERROR_STOP=1` como **argumentos separados** — `-v ON_ERROR_STOP=1` pegado
+    /// en un solo argv hace que `psql` lea la variable con nombre `" ON_ERROR_STOP"` y aborte
+    /// (#244)— y ninguna opción con un espacio incrustado.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requiere un motor de contenedores, y el CI no levanta ninguno: se ejecuta con cargo test -- --ignored"]
     async fn on_error_stop_se_inyecta_en_secciones_de_base() {
@@ -3851,11 +3854,23 @@ chmod +x /tmp/cliente
 
         assert_eq!(codigo, 0, "el reparto entero sale con cero");
 
-        // Leemos los args de la última invocación (el doble sobrescribe /tmp/args cada vez)
+        // Leemos los args de la última invocación (el doble sobrescribe /tmp/args cada vez),
+        // un argv por línea, y exigimos fronteras exactas: el flag tiene que viajar en dos
+        // argumentos —`-v` y `ON_ERROR_STOP=1`— y ninguna opción puede llevar un espacio
+        // incrustado, que es justo lo que `psql` rechaza como nombre de variable (#244).
         let args_ultima = texto_de_una_orden(&cliente, contenedor.nombre(), "cat /tmp/args").await;
+        let lineas: Vec<&str> = args_ultima.lines().collect();
         assert!(
-            args_ultima.contains("-v ON_ERROR_STOP=1"),
-            "la última sección (base2) debería recibir -v ON_ERROR_STOP=1: {args_ultima}"
+            lineas.contains(&"-v") && lineas.contains(&"ON_ERROR_STOP=1"),
+            "la última sección (base2) debería recibir `-v` y `ON_ERROR_STOP=1` como argv \
+             separados (un argumento por línea): {args_ultima}"
+        );
+        assert!(
+            !lineas
+                .iter()
+                .any(|linea| linea.starts_with('-') && linea.contains(' ')),
+            "ningún argumento puede ser una opción con un espacio incrustado —regresión de \
+             `-v ON_ERROR_STOP=1` pegado (#244)—: {args_ultima}"
         );
 
         hilo.join().expect("el hilo del volcado no se puede caer");
