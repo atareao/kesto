@@ -1,0 +1,5 @@
+schema: spec-driven
+created: 2026-12-01
+goal: "Exponer la version del backend por canal autenticado (GET
+  /api/v1/auth/session) para que /ajustes la muestre; SEC-21 la retiro de
+  /health y el panel quedo huerfano (issue #240)"
