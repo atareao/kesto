@@ -215,9 +215,9 @@ El bloque `COPY … FROM stdin` SHALL reconocerse **como lo reconoce `psql`**, n
 
 El nombre de base que sale de un `\connect` SHALL entregarse como **valor** de la opción `-d`, nunca como un argumento suelto: un nombre que empiece por `-` NO SHALL interpretarse como una opción de `psql` (verificado: `psql -d -c …` busca una base llamada `-c`, y `-d --help` una llamada `--help`). Y un nombre con forma de **cadena de conexión** —con un `=` o con el esquema `postgres://` o `postgresql://`, que es lo que hace que libpq lea el valor como *conninfo* y de ahí saque `host`, `port`, `user`…— SHALL **rechazarse**: la restauración SHALL fallar sin ejecutar esa sección ni las siguientes, y el motivo NO SHALL publicar el valor. La comprobación del esquema SHALL ser **sin distinguir mayúsculas** —libpq reconoce el prefijo literal y es sensible a mayúsculas, así que el motor SHALL ser un **superconjunto** de lo que libpq expande y SHALL rechazar también `POSTGRES://…`, que libpq trataría como nombre plano—: rechazar de más es **fail-closed** y deliberado. La base de la **primera** sección —`db_name` o `postgres`— NO SHALL validarse: la elige el operador en la configuración del target, no viene del volcado.
 
-El volcado NO SHALL materializarse: las secciones SHALL entregarse al `stdin` de cada `psql` conforme se leen, con la memoria acotada a la línea en curso. La restauración SHALL darse por buena solo si **todas** las secciones acaban con **código de salida cero**, y los errores de SQL **dentro** de una sección NO SHALL detectarse **por ahora**: `psql` sin `ON_ERROR_STOP` sale con `0` ante un error de SQL, así que una sección cuyas sentencias fallaron se da por buena. El spec declara ese límite a propósito —es preferible a prometer una garantía que el código no da—, y cerrarlo va en el issue **#175**.
+El volcado NO SHALL materializarse: las secciones SHALL entregarse al `stdin` de cada `psql` conforme se leen, con la memoria acotada a la línea en curso. La restauración SHALL darse por buena solo si **todas** las secciones acaban con **código de salida cero**, y **cualquier error de SQL dentro de una sección SHALL hacer fallar la restauración entera**: cada orden de sección PostgreSQL SHALL ejecutarse con `-v ON_ERROR_STOP=1` para que `psql` no salga con `0` ante un error de SQL. La sección de globals de un volcado global —la que precede al primer `\connect` de primer nivel— SHALL ejecutarse **sin** `ON_ERROR_STOP`, porque sus `CREATE ROLE`/`CREATE DATABASE` chocan con el destino aunque sea limpio; las secciones de base que siguen SHALL ejecutarse con `ON_ERROR_STOP=1`.
 
-El porqué: `pg_dumpall` separa las bases con `\connect`, y el único modo de `psql` que rechaza metacomandos —`\restrict`— **bloquea `\connect`**: anteponerlo a un volcado global desvía los datos a la base equivocada. Trocear por base permite ignorar los metacomandos de cada sección sin perder el `\connect`. Ignorarlos es la guarda principal —sin metacomandos que entregar, no hay nada que ejecutar—; `\restrict` es la segunda capa, y el `\unrestrict` que un volcado hostil pudiera traer cae con los demás metacomandos, así que no puede deshacerla. Queda fuera, y se documenta en la frontera de confianza, `COPY … FROM PROGRAM`: es SQL, no un metacomando, y solo lo admite un superusuario.
+El porqué: `pg_dumpall` separa las bases con `\connect`, y el único modo de `psql` que rechaza metacomandos —`\restrict`— **bloquea `\connect`**: anteponerlo a un volcado global desvía los datos a la base equivocada. Trocear por base permite ignorar los metacomandos de cada sección sin perder el `\connect`. Ignorarlos es la guarda principal —sin metacomandos que entregar, no hay nada que ejecutar—; `\restrict` es la segunda capa, y el `\unrestrict` que un volcado hostil pudiera traer cae con los demás metacomandos, así que no puede deshacerla. Queda fuera, y se documenta en la frontera de confianza, `COPY … FROM PROGRAM`: es SQL, no un metacomando, y solo lo admite un superusuario. El `ON_ERROR_STOP` es la garantía de que un error de SQL no pase inadvertido: sin él, `psql` sale con `0` ante un error de SQL (verificado) y una sección cuyas sentencias fallaron se daría por buena, dejando la restauración a medias sin que el código de salida lo delate.
 
 #### Scenario: Un `\connect` a primer nivel abre una sección por base
 
@@ -228,10 +228,49 @@ El porqué: `pg_dumpall` separa las bases con `\connect`, y el único modo de `p
 
 #### Scenario: El nombre de base del `\connect` no se convierte en una opción
 
-- **GIVEN** un volcado cuyo `\connect` nombra una base que empieza por `-`
+- **AND** NO SHALL entregarse al `psql`
+
+#### Scenario: Una sección que falla falla la restauración entera
+
+- **GIVEN** un volcado de dos secciones donde la orden de la segunda sale con un código distinto de cero
 - **WHEN** se restaura
-- **THEN** ese nombre SHALL entregarse como valor de `-d`
-- **AND** `psql` NO SHALL leerlo como una opción
+- **THEN** la restauración SHALL acabar en `failed` con el motivo del contenedor
+- **AND** NO SHALL darse por buena aunque la primera sección haya acabado bien
+
+#### Scenario: Un error de SQL dentro de una sección hace fallar la restauración
+
+- **GIVEN** un volcado de PostgreSQL con un error de SQL dentro de una sección de base (p. ej. `COPY` con datos inválidos, o `INSERT` a tabla inexistente)
+- **WHEN** se restaura con `-v ON_ERROR_STOP=1`
+- **THEN** `psql` SHALL salir con código de salida ≠ 0
+- **AND** la restauración SHALL acabar en `failed` con el motivo del contenedor
+- **AND** NO SHALL darse por buena aunque el resto de las secciones no se hubieran ejecutado
+
+#### Scenario: Un volcado limpio sobre destino limpio restaura con ON_ERROR_STOP
+
+- **GIVEN** un volcado de PostgreSQL sin errores de SQL y un destino limpio
+- **WHEN** se restaura con `-v ON_ERROR_STOP=1`
+- **THEN** todas las secciones SHALL acabar con código de salida cero
+- **AND** la restauración SHALL acabar en `success`
+
+#### Scenario: La sección de globals de un volcado global se ejecuta sin ON_ERROR_STOP
+
+- **GIVEN** un volcado global de PostgreSQL (`pg_dumpall`) con una sección de globals que contiene `CREATE ROLE`/`CREATE DATABASE`
+- **WHEN** se restaura sobre un destino limpio
+- **THEN** la sección de globals SHALL ejecutarse **sin** `-v ON_ERROR_STOP=1`, de modo que los `CREATE ROLE`/`CREATE DATABASE` que choquen con el destino (p. ej. `postgres`) NO SHALL hacer fallar la restauración
+- **AND** las secciones de base que siguen SHALL ejecutarse con `-v ON_ERROR_STOP=1`
+
+#### Scenario: La memoria no crece con el tamaño del volcado
+
+- **GIVEN** un volcado de PostgreSQL mucho mayor que el búfer del puente
+- **WHEN** la restauración está en curso
+- **THEN** los bytes retenidos NO SHALL crecer con el tamaño total del volcado
+
+#### Scenario: Un metacomando precedido de avance de página, tabulador vertical o retorno se descarta
+
+- **GIVEN** un volcado con un `\!` de primer nivel precedido de `\f`, `\v` o `\r`
+- **WHEN** se restaura
+- **THEN** el metacomando SHALL descartarse
+- **AND** el resto de la sección SHALL entregarse intacto
 
 #### Scenario: El nombre de base del `\connect` no se convierte en una cadena de conexión
 
@@ -282,24 +321,119 @@ El porqué: `pg_dumpall` separa las bases con `\connect`, y el único modo de `p
 - **THEN** ese `\unrestrict` SHALL descartarse como cualquier otro metacomando
 - **AND** NO SHALL entregarse al `psql`
 
-#### Scenario: Una sección que falla falla la restauración entera
+#### Scenario: Un `FROM stdin` que no abre un `COPY` no se confunde con uno que sí
 
-- **GIVEN** un volcado de dos secciones donde la orden de la segunda sale con un código distinto de cero
+- **GIVEN** un volcado con `COPY nope TO STDOUT; -- FROM stdin` y con `COPY (SELECT 1 FROM stdin_x) TO STDOUT;`
 - **WHEN** se restaura
-- **THEN** la restauración SHALL acabar en `failed` con el motivo del contenedor
-- **AND** NO SHALL darse por buena aunque la primera sección haya acabado bien
+- **THEN** NO SHALL entrar en modo `COPY`
+- **AND** un `\connect` posterior SHALL seguir tratándose como frontera
 
-#### Scenario: La memoria no crece con el tamaño del volcado
+#### Scenario: Un `\connect` sin nombre no abre una sección
 
-- **GIVEN** un volcado de PostgreSQL mucho mayor que el búfer del puente
-- **WHEN** la restauración está en curso
-- **THEN** los bytes retenidos NO SHALL crecer con el tamaño total del volcado
+- **GIVEN** un volcado con un `\connect` sin nombre de base
+- **WHEN** se restaura
+- **THEN** NO SHALL abrirse una sección nueva
+- **AND** la base en curso NO SHALL cambiar
 
-#### Scenario: Un metacomando precedido de avance de página, tabulador vertical o retorno se descarta
+#### Scenario: El alias `\c` abre una sección como `\connect`
 
-- **GIVEN** un volcado con un `\!` de primer nivel precedido de `\f`, `\v` o `\r`
+- **GIVEN** un volcado con un `\c <base>` de primer nivel
+- **WHEN** se restaura
+- **THEN** SHALL tratarse como una frontera, igual que `\connect <base>`
+- **AND** `\cd` y `\conninfo` NO SHALL tratarse como fronteras
+
+#### Scenario: Un `psql` que no honra `\restrict` falla la restauración
+
+- **GIVEN** un contenedor `postgresql` cuyo `psql` es anterior al mínimo de su rama (por ejemplo, 17.5)
+- **WHEN** se restaura un volcado
+- **THEN** la restauración SHALL acabar en `failed`
+- **AND** el motivo SHALL nombrar el contenedor, la versión leída y el mínimo (17.6, o el de su rama)
+- **AND** NO SHALL restaurarse ninguna sección del volcado
+
+### Requirement: La restauración exige un cliente `psql` que honre `\restrict`
+
+La restauración de un target `postgresql` SHALL comprobar, **antes** de leer una sola línea del volcado y con el **mismo binario** que usará el reparto, que el cliente del contenedor honra `\restrict`. La comprobación SHALL ejecutar `<binario> --version` —sin la credencial, porque `--version` no conecta— y SHALL aceptar al cliente solo si su versión es `psql` 17.6 o el mínimo de su rama: 16.10, 15.14, 14.19, 13.22; PostgreSQL 18 SHALL aceptarse por traerlo de serie. Cuando la sonda no llegue a término, salga con un código distinto de cero, o la versión **no** honre `\restrict` —incluida una salida de la que no se pueda leer la versión, que SHALL tratarse como «no lo honra»—, la restauración SHALL acabar en `failed` con un motivo que nombre el contenedor, la versión leída y el mínimo, y NO SHALL restaurar nada. El motivo NO SHALL publicar la credencial.
+
+El porqué: `\restrict` es la **segunda** capa del endurecimiento, la que convierte un fallo de la primera —un borde léxico del troceador que no se reconozca— en un rechazo del cliente. Sin ella, un volcado hostil conseguiría ejecutar metacomandos como `root` en el contenedor destino, y «la capa 1 sigue en pie» no es una garantía de producción sino una afirmación que la batería de pruebas verifica a mano. Por eso la restauración **falla en voz alta** en vez de degradarse.
+
+#### Scenario: Un `psql` que no honra `\restrict` falla la restauración
+
+- **GIVEN** un contenedor `postgresql` cuyo `psql` es anterior al mínimo de su rama (por ejemplo, 17.5)
+- **WHEN** se restaura un volcado
+- **THEN** la restauración SHALL acabar en `failed`
+- **AND** el motivo SHALL nombrar el contenedor, la versión leída y el mínimo (17.6, o el de su rama)
+- **AND** NO SHALL restaurarse ninguna sección del volcado
+
+#### Scenario: La restauración se falla ante un error de SQL dentro de una sección
+
+- **GIVEN** un volcado con una sección que contiene un error de SQL (p. ej. `COPY` con datos inválidos, `INSERT` a tabla inexistente, `CREATE TABLE` con sintaxis incorrecta)
+- **WHEN** se restaura con `-v ON_ERROR_STOP=1`
+- **THEN** `psql` SHALL salir con código de salida distinto de cero
+- **AND** la restauración SHALL acabar en `failed` con el motivo del contenedor
+- **AND** NO SHALL darse por buena la restauración aunque el resto de las secciones no se hubieran ejecutado
+
+#### Scenario: Un volcado limpio sobre destino limpio restaura con ON_ERROR_STOP
+
+- **GIVEN** un volcado de PostgreSQL sin errores de SQL y un destino limpio
+- **WHEN** se restaura con `-v ON_ERROR_STOP=1`
+- **THEN** todas las secciones SHALL acabar con código de salida cero
+- **AND** la restauración SHALL acabar en `success`
+
+#### Scenario: La sección de globals de un volcado global se ejecuta sin ON_ERROR_STOP
+
+- **GIVEN** un volcado global de PostgreSQL (`pg_dumpall`) con una sección de globals que contiene `CREATE ROLE`/`CREATE DATABASE`
+- **WHEN** se restaura sobre un destino limpio
+- **THEN** la sección de globals SHALL ejecutarse **sin** `-v ON_ERROR_STOP=1`, de modo que los `CREATE ROLE`/`CREATE DATABASE` que chocan con el destino (p. ej. `postgres`) NO SHALL hacer fallar la restauración
+- **AND** las secciones de base que siguen SHALL ejecutarse con `-v ON_ERROR_STOP=1`
+- **AND** la restauración SHALL seguir en `success` si las bases se restauran correctamente
+
+#### Scenario: El nombre de base del `\connect` no se convierte en una cadena de conexión
+
+- **GIVEN** un volcado cuyo `\connect` nombra una base con forma de cadena de conexión
+- **WHEN** la restauración reparte las secciones
+- **THEN** SHALL fallar sin ejecutar esa sección ni las siguientes
+- **AND** la comprobación NO SHALL distinguir mayúsculas: `POSTGRES://…` SHALL rechazarse igual, aunque libpq lo trataría como un nombre plano (superconjunto deliberado, *fail-closed*)
+
+#### Scenario: Un `\connect` dentro de un literal no es una frontera
+
+- **GIVEN** un volcado con un cuerpo de función que contiene una línea `\connect <base>` dentro de un dólar o de una comilla
+- **WHEN** se restaura
+- **THEN** ese `\connect` NO SHALL tratarse como frontera
+- **AND** el cuerpo de la función SHALL restaurarse íntegro
+
+#### Scenario: Un `\connect` tras una comilla escapada no es una frontera
+
+- **GIVEN** un volcado con un literal `E'…\'…'` que contiene, en una línea, un `\connect <otra>`
+- **WHEN** se restaura
+- **THEN** ese `\connect` NO SHALL tratarse como frontera
+- **AND** la sección SHALL seguir entregándose a la base en curso
+
+#### Scenario: Los metacomandos del volcado no se ejecutan
+
+- **GIVEN** un volcado que contiene una línea `\!` de primer nivel con una orden de shell
+- **WHEN** se restaura
+- **THEN** la orden de shell NO SHALL ejecutarse
+- **AND** la restauración SHALL completar el resto del volcado
+
+#### Scenario: Un metacomando precedido de espacios se descarta igual
+
+- **GIVEN** un volcado con un `\!` de primer nivel precedido de espacios o de un tabulador
 - **WHEN** se restaura
 - **THEN** ese metacomando SHALL descartarse como cualquier otro
+- **AND** NO SHALL entregarse al `psql`
+
+#### Scenario: Los datos de un `COPY` no se descartan
+
+- **GIVEN** un volcado con un bloque `COPY` cuyos datos incluyen una línea que parece un metacomando
+- **WHEN** se restaura
+- **THEN** esos datos SHALL restaurarse íntegros
+- **AND** NO SHALL descartarse ninguna línea del bloque
+
+#### Scenario: El `\unrestrict` del volcado no deshace la guarda
+
+- **GIVEN** un volcado que trae un `\unrestrict <clave>` de primer nivel
+- **WHEN** se restaura
+- **THEN** ese `\unrestrict` SHALL descartarse como cualquier otro metacomando
 - **AND** NO SHALL entregarse al `psql`
 
 #### Scenario: Un `FROM stdin` que no abre un `COPY` no se confunde con uno que sí
@@ -322,17 +456,3 @@ El porqué: `pg_dumpall` separa las bases con `\connect`, y el único modo de `p
 - **WHEN** se restaura
 - **THEN** SHALL tratarse como una frontera, igual que `\connect <base>`
 - **AND** `\cd` y `\conninfo` NO SHALL tratarse como fronteras
-
-### Requirement: La restauración exige un cliente `psql` que honre `\restrict`
-
-La restauración de un target `postgresql` SHALL comprobar, **antes** de leer una sola línea del volcado y con el **mismo binario** que usará el reparto, que el cliente del contenedor honra `\restrict`. La comprobación SHALL ejecutar `<binario> --version` —sin la credencial, porque `--version` no conecta— y SHALL aceptar al cliente solo si su versión es `psql` 17.6 o el mínimo de su rama: 16.10, 15.14, 14.19, 13.22; PostgreSQL 18 SHALL aceptarse por traerlo de serie. Cuando la sonda no llegue a término, salga con un código distinto de cero, o la versión **no** honre `\restrict` —incluida una salida de la que no se pueda leer la versión, que SHALL tratarse como «no lo honra»—, la restauración SHALL acabar en `failed` con un motivo que nombre el contenedor, la versión leída y el mínimo, y NO SHALL restaurar nada. El motivo NO SHALL publicar la credencial.
-
-El porqué: `\restrict` es la **segunda** capa del endurecimiento, la que convierte un fallo de la primera —un borde léxico del troceador que no se reconozca— en un rechazo del cliente. Sin ella, un volcado hostil conseguiría ejecutar metacomandos como `root` en el contenedor destino, y «la capa 1 sigue en pie» no es una garantía de producción sino una afirmación que la batería de pruebas verifica a mano. Por eso la restauración **falla en voz alta** en vez de degradarse.
-
-#### Scenario: Un `psql` que no honra `\restrict` falla la restauración
-
-- **GIVEN** un contenedor `postgresql` cuyo `psql` es anterior al mínimo de su rama (por ejemplo, 17.5)
-- **WHEN** se restaura un volcado
-- **THEN** la restauración SHALL acabar en `failed`
-- **AND** el motivo SHALL nombrar el contenedor, la versión leída y el mínimo (17.6, o el de su rama)
-- **AND** NO SHALL restaurarse ninguna sección del volcado
