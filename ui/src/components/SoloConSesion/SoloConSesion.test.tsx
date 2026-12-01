@@ -38,8 +38,8 @@ function montar(entrada: string) {
   )
 }
 
-const SALUD = { version: '0.1.0' } as const
-const SESION = { sub: 'ana', email: 'ana@example.org' } as const
+const SALUD = {} as const
+const SESION = { sub: 'ana', email: 'ana@example.org', version: '0.1.0' } as const
 
 beforeEach(() => {
   instalarEventSourceFalso()
