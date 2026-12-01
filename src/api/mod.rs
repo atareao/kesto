@@ -891,4 +891,49 @@ mod tests {
             .expect("la tarea del servidor no debe entrar en pánico")
             .expect("el servidor debe cerrar sin error");
     }
+
+    #[tokio::test]
+    async fn la_sesion_incluye_la_version_del_binario() {
+        // Escenario 1 del delta de `2026-12-01-version-sesion-ajustes`: con
+        // sesión válida, la envoltura de la sesión lleva en `data.version` la
+        // versión del binario (`CARGO_PKG_VERSION`) — el canal autenticado por
+        // el que el panel conoce la versión desde que SEC-21 la retiró de
+        // `GET /api/v1/health`.
+        let respuesta = get_with_cookie(
+            router_oidc().await,
+            "/api/v1/auth/session",
+            &cookie_de_sesion(),
+        )
+        .await;
+
+        assert_eq!(respuesta.status(), StatusCode::OK);
+
+        let cuerpo = body_json(respuesta).await;
+
+        assert_eq!(cuerpo["status"], 200);
+        assert_eq!(
+            cuerpo["data"]["version"],
+            env!("CARGO_PKG_VERSION"),
+            "data.version debe traer la versión del binario: {cuerpo}"
+        );
+    }
+
+    #[tokio::test]
+    async fn la_sesion_sin_cookie_no_filtra_la_version() {
+        // Escenario 2 del delta — **guardia**: sin cookie, el `401` del *gate*
+        // es la respuesta a «¿hay sesión?», y el cuerpo no publica la versión:
+        // para quien no ha entrado la sesión no es canal, y SEC-21 la retiró
+        // precisamente de los endpoints públicos.
+        let respuesta = get(router_oidc().await, "/api/v1/auth/session").await;
+
+        assert_eq!(respuesta.status(), StatusCode::UNAUTHORIZED);
+
+        let cuerpo = body_json(respuesta).await;
+
+        assert_eq!(cuerpo["status"], 401);
+        assert!(
+            !cuerpo.to_string().contains("\"version\""),
+            "el 401 no puede publicar la versión en ninguna parte del cuerpo: {cuerpo}"
+        );
+    }
 }

@@ -46,7 +46,8 @@ function manejadorCon(sobre: Partial<Record<string, ManejadorDeFetch>> = {}): Ma
     if (especifico !== undefined) return especifico(llamada)
 
     if (llamada.ruta === '/api/v1/health') {
-      return { status: 200, data: { version: '0.4.1' } }
+      // SEC-21: la salud ya no publica `version`; la versión llega por la sesión.
+      return { status: 200, data: {} }
     }
     if (llamada.ruta === '/api/v1/auth/session') {
       return { status: 404, message: 'ruta no encontrada' }
@@ -73,12 +74,21 @@ afterEach(() => {
 
 describe('pantalla de Ajustes', () => {
   it('muestra la versión y el modo de autenticación', async () => {
-    instalarFetchFalso(manejadorCon())
+    instalarFetchFalso(
+      manejadorCon({
+        // SEC-21: la versión viaja en `GET /api/v1/auth/session` (canal autenticado).
+        'GET /api/v1/auth/session': () => ({
+          status: 200,
+          data: { sub: 'lorenzo', email: 'lorenzo@atareao.es', version: '9.9.9-test' },
+        }),
+      }),
+    )
 
     const { unmount } = montar()
 
-    expect(await screen.findByText('0.4.1')).toBeInTheDocument()
-    expect(screen.getByText(/desactivada/i)).toBeInTheDocument()
+    expect(await screen.findByText('9.9.9-test')).toBeInTheDocument()
+    // Con sesión válida el modo derivado de la sesión es OIDC, no «Desactivada».
+    expect(screen.getByText('OIDC')).toBeInTheDocument()
     unmount()
   })
 

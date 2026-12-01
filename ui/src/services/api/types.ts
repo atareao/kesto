@@ -376,7 +376,6 @@ export interface ListadoDeRestauraciones {
  * sesión.
  */
 export interface Health {
-  version?: string
   auth_mode?: ModoDeAutenticacion
 }
 
@@ -387,6 +386,8 @@ export interface Health {
 export interface Sesion {
   sub: string
   email: string
+  /** Versión del binario que contesta la sesión; en modo `disabled` no hay sesión que la traiga. */
+  version: string
 }
 
 // ─── Stream de eventos ───────────────────────────────────────────────────────

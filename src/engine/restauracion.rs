@@ -1104,9 +1104,9 @@ pub async fn ejecutar_las_ordenes(
 /// restauración entera: el `?` corta el bucle y el fallo sube.
 ///
 /// La garantía es **esa y no más**: se falla cuando una orden sale con un código distinto de cero.
-/// Los errores de SQL **dentro** de una sección **no** se detectan —`psql` sin `ON_ERROR_STOP` sale
-/// con `0` ante un error de SQL—, así que una sección cuyas sentencias fallaron se da por buena. Es
-/// una decisión **aparte** de este endurecimiento y va por su cuenta: **issue #175**.
+/// Cualquier error de SQL **dentro** de una sección hace fallar la restauración entera: `ON_ERROR_STOP=1`
+/// en las secciones de base (globals con tolerancia controlada), de modo que un `?` corta el bucle y el
+/// fallo sube.
 ///
 /// La base de una sección que sale de un `\connect` es contenido no confiable y **no** puede tener
 /// forma de cadena de conexión —ver [`parece_cadena_de_conexion`]—: si la tiene, la restauración
@@ -1183,7 +1183,10 @@ async fn ejecutar_por_secciones(
         // fallar ante cualquier error de SQL, para no dar por buena una restauración a medias. La
         // primera sección (de globals, antes del primer `\connect`) se ejecuta sin ON_ERROR_STOP.
         if base_del_volcado {
-            orden.cmd.push("-v ON_ERROR_STOP=1".to_string());
+            // Dos argv separados: `-v ON_ERROR_STOP=1` pegado en un solo argumento hace que
+            // `psql` lea el resto como asignación con nombre `" ON_ERROR_STOP"` y aborte (#244).
+            orden.cmd.push("-v".to_string());
+            orden.cmd.push("ON_ERROR_STOP=1".to_string());
         }
 
         // La sección, como [`AsyncRead`]: entrega la guarda `\restrict` delante, después el
@@ -3787,8 +3790,8 @@ chmod +x /tmp/cliente\n";
         }
     }
 
-    /// Guion de doble que captura **todos** los argumentos para verificar la inyección de
-    /// `-v ON_ERROR_STOP=1`.
+    /// Guion de doble que captura **todos** los argumentos —uno por línea— para verificar la
+    /// inyección de `-v` y `ON_ERROR_STOP=1` como argv separado.
     const GUION_DEL_DOBLE_CON_ARGS: &str = r#"cat > /tmp/cliente <<'KESTO'
 #!/bin/sh
 if [ "$1" = "--version" ]; then
@@ -3796,9 +3799,10 @@ if [ "$1" = "--version" ]; then
   exit 0
 fi
 # El primer argumento tras el nombre del script es la base (el `orden_de_una_seccion`
-# la añade al final de la plantilla, y `-v ON_ERROR_STOP=1` va detrás).
+# la añade al final de la plantilla, y el flag de ON_ERROR_STOP va detrás). Los args se
+# registran uno por línea, para poder exigir fronteras de argv exactas en la aserción.
 base="$1"
-echo "$@" > /tmp/args
+printf '%s\n' "$@" > /tmp/args
 echo "sección para base: $base" > "/tmp/seccion-$base"
 if [ "$base" = "mala" ]; then
   echo "error SQL en sección mala" >&2
@@ -3819,11 +3823,13 @@ chmod +x /tmp/cliente
         }
     }
 
-    /// **RED: `-v ON_ERROR_STOP=1` se inyecta en las secciones de base (no en globals).**
+    /// **RED: `-v` y `ON_ERROR_STOP=1` se inyectan como argv separado en las secciones de base.**
     ///
     /// Con un volcado de tres secciones (globals + dos bases), el doble de cliente captura
-    /// los argumentos que recibe. La primera invocación (globals) NO debe llevar `-v ON_ERROR_STOP=1`.
-    /// Las dos siguientes (bases) SÍ deben llevarlo.
+    /// los argumentos que recibe, uno por línea. La última invocación (base2) debe recibir
+    /// `-v` y `ON_ERROR_STOP=1` como **argumentos separados** — `-v ON_ERROR_STOP=1` pegado
+    /// en un solo argv hace que `psql` lea la variable con nombre `" ON_ERROR_STOP"` y aborte
+    /// (#244)— y ninguna opción con un espacio incrustado.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requiere un motor de contenedores, y el CI no levanta ninguno: se ejecuta con cargo test -- --ignored"]
     async fn on_error_stop_se_inyecta_en_secciones_de_base() {
@@ -3851,11 +3857,23 @@ chmod +x /tmp/cliente
 
         assert_eq!(codigo, 0, "el reparto entero sale con cero");
 
-        // Leemos los args de la última invocación (el doble sobrescribe /tmp/args cada vez)
+        // Leemos los args de la última invocación (el doble sobrescribe /tmp/args cada vez),
+        // un argv por línea, y exigimos fronteras exactas: el flag tiene que viajar en dos
+        // argumentos —`-v` y `ON_ERROR_STOP=1`— y ninguna opción puede llevar un espacio
+        // incrustado, que es justo lo que `psql` rechaza como nombre de variable (#244).
         let args_ultima = texto_de_una_orden(&cliente, contenedor.nombre(), "cat /tmp/args").await;
+        let lineas: Vec<&str> = args_ultima.lines().collect();
         assert!(
-            args_ultima.contains("-v ON_ERROR_STOP=1"),
-            "la última sección (base2) debería recibir -v ON_ERROR_STOP=1: {args_ultima}"
+            lineas.contains(&"-v") && lineas.contains(&"ON_ERROR_STOP=1"),
+            "la última sección (base2) debería recibir `-v` y `ON_ERROR_STOP=1` como argv \
+             separados (un argumento por línea): {args_ultima}"
+        );
+        assert!(
+            !lineas
+                .iter()
+                .any(|linea| linea.starts_with('-') && linea.contains(' ')),
+            "ningún argumento puede ser una opción con un espacio incrustado —regresión de \
+             `-v ON_ERROR_STOP=1` pegado (#244)—: {args_ultima}"
         );
 
         hilo.join().expect("el hilo del volcado no se puede caer");
@@ -3875,7 +3893,8 @@ chmod +x /tmp/cliente
         texto_de_una_orden(&cliente, contenedor.nombre(), GUION_DEL_DOBLE_CON_ARGS).await;
 
         // Volcado: globals ok + base 'mala' que falla con exit=3
-        let volcado = b"CREATE ROLE roleglobal;\n\\connect mala\nCREATE TABLE t (x int);\n".to_vec();
+        let volcado =
+            b"CREATE ROLE roleglobal;\n\\connect mala\nCREATE TABLE t (x int);\n".to_vec();
         let TunelDeRestauracion { escritor, lector } = tunel_de_restauracion("volcado.sql", 4);
         let hilo = alimentar_el_tunel(escritor, volcado);
 
@@ -3903,5 +3922,4 @@ chmod +x /tmp/cliente
         hilo.join().expect("el hilo del volcado no se puede caer");
         contenedor.retirar().await;
     }
-
 }
