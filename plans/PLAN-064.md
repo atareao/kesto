@@ -24,14 +24,15 @@ Bloqueante de: release v0.22.0 (PR #243, development→main, E2E (docker) en roj
 - D2. La corrección es dos `push` separados; NO `-vON_ERROR_STOP=1` pegado (también válido para psql, pero el argv separado es la forma canónica y la que el test exige).
 - D3. El doble de la prueba pasa a registrar args uno por línea: `echo "$@"` unido por espacios es ciego a la frontera de argv — causa por la que el unit dio verde con el código malo.
 - D4. Los dos tests `#[ignore]` del motor corren en local contra podman (`DOCKER_HOST=unix:///run/user/1000/podman/podman.sock`, `KESTO_MASTER_KEY` de relleno ≥ 32 caracteres) durante el ciclo RED/GREEN; el CI no los ejecuta y el e2e de CI es la red de seguridad.
+- D5. Con el argv corregido, el e2e destapó una segunda capa del mismo bloqueo: en un `pg_dumpall` real (verificado contra `postgres:18-alpine`), el `CREATE DATABASE` de la base *siguiente* viaja en la **cola de la sección anterior** —el `CREATE DATABASE pruebas` cae en la sección `postgres`—, así que con `ON_ERROR_STOP=1` activo el destino debe estar limpio de **todas** las bases que el volcado recrea. El escenario solo borraba `almacen_a`/`almacen_b` y dejaba viva `pruebas` (la `POSTGRES_DB` del contenedor); se completa la limpieza (`["almacen_a", "almacen_b", BASE]`) en el propio escenario, que es la premisa «destino limpio» del change archivado `2026-11-30-on-error-stop-restauracion`. No se toca el motor ni se relaja #175.
 
 ## Tareas (TDD)
 
-- [ ] T1. RED — `GUION_DEL_DOBLE_CON_ARGS` escribe los args uno por línea; `on_error_stop_se_inyecta_en_secciones_de_base` aserta líneas exactas `-v` y `ON_ERROR_STOP=1` en la última sección. Ejecutarla con motor local (podman) y verificar que FALLA con el código actual.
-- [ ] T2. GREEN — separar el push en dos elementos en `ejecutar_por_secciones`; la prueba T1 pasa con motor local.
-- [ ] T3. E2E local — `cargo test --locked --features e2e --test e2e copia_y_restauracion_global_de_postgresql` en verde (la prueba que está roja en CI).
-- [ ] T4. Puertas — `just check` (fmt/clippy/test del workspace) en verde; sin warnings.
-- [ ] T5. Docs — actualizar los párrafos desfasados de `docs/ARQUITECTURA.md` y `AGENTS.md` (#175 detectado; argv corregido).
+- [x] T1. RED — `GUION_DEL_DOBLE_CON_ARGS` escribe los args uno por línea; `on_error_stop_se_inyecta_en_secciones_de_base` aserta líneas exactas `-v` y `ON_ERROR_STOP=1` en la última sección. Ejecutarla con motor local (podman) y verificar que FALLA con el código actual.
+- [x] T2. GREEN — separar el push en dos elementos en `ejecutar_por_secciones`; la prueba T1 pasa con motor local.
+- [x] T3. E2E local — `cargo test --locked --features e2e --test e2e copia_y_restauracion_global_de_postgresql` en verde (la prueba que está roja en CI).
+- [x] T4. Puertas — `just check` (fmt/clippy/test del workspace) en verde; sin warnings.
+- [x] T5. Docs — actualizar los párrafos desfasados de `docs/ARQUITECTURA.md` y `AGENTS.md` (#175 detectado; argv corregido).
 - [ ] T6. PR `feature/244-psql-on-error-stop-argv` → development con CI completo en verde (incluido «E2E (docker)»); merge.
 - [ ] T7. Auditoría @rust-reviewer del diff.
 - [ ] T8. Release: verificar que #243 re-corre CI en verde, merge, tag v0.22.0, release.yml publica imagen, despliegue en co1 y verificación de /ajustes.
