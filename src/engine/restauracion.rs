@@ -1183,7 +1183,10 @@ async fn ejecutar_por_secciones(
         // fallar ante cualquier error de SQL, para no dar por buena una restauración a medias. La
         // primera sección (de globals, antes del primer `\connect`) se ejecuta sin ON_ERROR_STOP.
         if base_del_volcado {
-            orden.cmd.push("-v ON_ERROR_STOP=1".to_string());
+            // Dos argv separados: `-v ON_ERROR_STOP=1` pegado en un solo argumento hace que
+            // `psql` lea el resto como asignación con nombre `" ON_ERROR_STOP"` y aborte (#244).
+            orden.cmd.push("-v".to_string());
+            orden.cmd.push("ON_ERROR_STOP=1".to_string());
         }
 
         // La sección, como [`AsyncRead`]: entrega la guarda `\restrict` delante, después el
