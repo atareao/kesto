@@ -1,4 +1,34 @@
 # Changelog
+## [0.22.0] - 2026-12-01
+
+### Bug Fixes
+
+- *(restauracion)* -v y ON_ERROR_STOP=1 como argv separados para psql (issue #244)
+
+### Documentation
+
+- Abrir PLAN-063 y change OpenSpec de versión en /ajustes (issue #240)
+- Corregir design/tasks — versión solo en sesión OIDC (Disabled no monta /auth/*)
+- Archivar change de versión en sesión y documentar FEATURE-063
+- Abrir PLAN-064 y change de fix argv ON_ERROR_STOP (issue #244)
+- Actualizar párrafos desfasados de #175 en ARQUITECTURA y AGENTS
+- Corregir la cláusula de volcado de una sola base en ARQUITECTURA (audit PR #245)
+- Registrar la corrección de la auditoría y el issue #246 en PLAN-064 y tasks
+
+### Features
+
+- *(auth)* Exponer la versión del binario en la sesión para /ajustes (issue #240)
+
+### Styling
+
+- Apply formatting
+
+### Testing
+
+- *(restauracion)* Exigir fronteras de argv en el doble de ON_ERROR_STOP (issue #244)
+- *(e2e)* Borrar también `pruebas` antes de restaurar el volcado global de postgres (issue #244)
+- Marcar tareas del change y del plan (issue #244)
+- CI del PR en verde con E2E (docker) — casilla 3.3 (issue #244)
 ## [0.21.0] - 2026-12-01
 
 ### Bug Fixes
@@ -21,6 +51,10 @@
 ### Features
 
 - *(ui)* Añadir pestañas al modal de tarea
+
+### Miscellaneous Tasks
+
+- Release v0.21.0
 ## [0.20.0] - 2026-11-29
 
 ### Documentation
