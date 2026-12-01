@@ -20,6 +20,7 @@
 ## 4. Documentación
 
 - [x] 4.1. Actualizar los párrafos desfasados de `docs/ARQUITECTURA.md` (#175) y `AGENTS.md`.
+- [x] 4.2. Auditoría @rust-reviewer (PR #245): corregir en `docs/ARQUITECTURA.md` la cláusula que daba por cubierto el volcado de una sola base —su única sección corre sin `ON_ERROR_STOP`, hueco heredado de #175— y abrir el issue de seguimiento **#246** para decidir la política.
 
 ## 5. Cierre
 
