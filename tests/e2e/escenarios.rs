@@ -1605,10 +1605,15 @@ async fn copia_y_restauracion_global_de_postgresql_reparte_cada_base_en_la_suya(
     )
     .await;
 
-    // El destino se deja limpio **de verdad**: sin las bases, el `CREATE DATABASE` del volcado
-    // tiene que volver a crearlas, que es justo lo que prueba que el reparto por secciones
-    // funciona.
-    for base in ["almacen_a", "almacen_b"] {
+    // El destino se deja limpio **de verdad**: el volcado global recrea las bases que volcó —las
+    // dos de siembra y también [`BASE`], la `POSTGRES_DB` del contenedor, cuyo `CREATE DATABASE`
+    // viaja en la cola de la sección `postgres`—, y las secciones de base se ejecutan con
+    // `ON_ERROR_STOP=1`: si una base que el volcado recrea sigue viva en el destino, su
+    // `CREATE DATABASE` falla y tira la restauración entera. Así que se borran **todas** las que
+    // el volcado va a crear —ni `postgres` ni `template1` hacen falta: el volcado no los crea—,
+    // y cada `CREATE DATABASE` del volcado tiene que volver a crear su base, que es justo lo que
+    // prueba que el reparto por secciones funciona.
+    for base in ["almacen_a", "almacen_b", BASE] {
         borrar_base_postgres(&mundo, &contenedor, base).await;
     }
 
