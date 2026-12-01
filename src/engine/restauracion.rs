@@ -1104,9 +1104,9 @@ pub async fn ejecutar_las_ordenes(
 /// restauración entera: el `?` corta el bucle y el fallo sube.
 ///
 /// La garantía es **esa y no más**: se falla cuando una orden sale con un código distinto de cero.
-/// Los errores de SQL **dentro** de una sección **no** se detectan —`psql` sin `ON_ERROR_STOP` sale
-/// con `0` ante un error de SQL—, así que una sección cuyas sentencias fallaron se da por buena. Es
-/// una decisión **aparte** de este endurecimiento y va por su cuenta: **issue #175**.
+/// Cualquier error de SQL **dentro** de una sección hace fallar la restauración entera: `ON_ERROR_STOP=1`
+/// en las secciones de base (globals con tolerancia controlada), de modo que un `?` corta el bucle y el
+/// fallo sube.
 ///
 /// La base de una sección que sale de un `\connect` es contenido no confiable y **no** puede tener
 /// forma de cadena de conexión —ver [`parece_cadena_de_conexion`]—: si la tiene, la restauración
@@ -3875,7 +3875,8 @@ chmod +x /tmp/cliente
         texto_de_una_orden(&cliente, contenedor.nombre(), GUION_DEL_DOBLE_CON_ARGS).await;
 
         // Volcado: globals ok + base 'mala' que falla con exit=3
-        let volcado = b"CREATE ROLE roleglobal;\n\\connect mala\nCREATE TABLE t (x int);\n".to_vec();
+        let volcado =
+            b"CREATE ROLE roleglobal;\n\\connect mala\nCREATE TABLE t (x int);\n".to_vec();
         let TunelDeRestauracion { escritor, lector } = tunel_de_restauracion("volcado.sql", 4);
         let hilo = alimentar_el_tunel(escritor, volcado);
 
@@ -3903,5 +3904,4 @@ chmod +x /tmp/cliente
         hilo.join().expect("el hilo del volcado no se puede caer");
         contenedor.retirar().await;
     }
-
 }
