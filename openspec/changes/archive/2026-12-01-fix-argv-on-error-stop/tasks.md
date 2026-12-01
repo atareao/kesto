@@ -24,5 +24,5 @@
 
 ## 5. Cierre
 
-- [ ] 5.1. PR a development y merge; release v0.22.0 desbloqueada (#243).
+- [x] 5.1. PR a development y merge; release v0.22.0 desbloqueada (#243). *(PR #245 mergeado en development — ad667d6; release v0.22.0 publicada: PR #243 mergeado, tag `v0.22.0`, `release.yml` success.)*
 - [ ] 5.2. `openspec archive 2026-12-01-fix-argv-on-error-stop`.
