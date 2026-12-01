@@ -15,7 +15,7 @@
 
 - [x] 3.1. `cargo test --locked --features e2e --test e2e copia_y_restauracion_global_de_postgresql` en verde.
 - [x] 3.2. `just check` en verde (fmt, clippy -D warnings, test del workspace).
-- [ ] 3.3. CI del PR en verde, incluido «E2E (docker)».
+- [x] 3.3. CI del PR en verde, incluido «E2E (docker)».
 
 ## 4. Documentación
 
