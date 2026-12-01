@@ -1,4 +1,26 @@
 # Changelog
+## [0.21.0] - 2026-12-01
+
+### Bug Fixes
+
+- *(restauracion)* Detectar errores SQL con ON_ERROR_STOP en secciones PostgreSQL
+
+### Dependencies
+
+- *(cargo)* Cerrar RUSTSEC-2026-0620 actualizando jsonwebtoken a 12
+
+### Documentation
+
+- *(stop-containers)* Archivar spec y cerrar PLAN-060
+- *(stop-containers)* Registrar E2E verificada en co1
+- *(incidente)* Plan y feature de la migración de co1 al motor
+- *(incidente)* Actualizar estado de #173 y ruta del plan
+- Documentar feature pestañas modal tarea y archivar plan
+- Abrir PLAN-063 para próxima feature
+
+### Features
+
+- *(ui)* Añadir pestañas al modal de tarea
 ## [0.20.0] - 2026-11-29
 
 ### Documentation
@@ -8,6 +30,10 @@
 ### Features
 
 - *(stop-containers)* Configurar paradas por tarea desde el panel
+
+### Miscellaneous Tasks
+
+- Release v0.20.0
 ## [0.19.2] - 2026-11-29
 
 ### Bug Fixes
