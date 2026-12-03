@@ -1733,6 +1733,98 @@ async fn un_psql_sin_restrict_falla_la_restauracion_sin_restaurar_nada() {
     mundo.cerrar().await;
 }
 
+/// Escenario: copia y restauración de PostgreSQL sobre un destino sucio falla.
+///
+/// **Guardián de #246.** La sección única de un volcado de una sola base (`pg_dump`) se ejecuta con
+/// `-v ON_ERROR_STOP=1`: sin esa opción, `psql` seguía tras el primer `CREATE TABLE` fallido —la
+/// tabla ya estaba en el destino— y terminaba con `0`, así que la restauración se daba por buena sin
+/// haber restaurado nada. El escenario restaura **dos veces** sobre el mismo destino sin limpiarlo:
+/// la primera siembra las tablas y la segunda tiene que acabar en `failed`.
+#[tokio::test]
+async fn copia_y_restauracion_de_postgresql_sobre_un_destino_sucio_falla() {
+    let mut mundo = Mundo::nuevo().await;
+
+    let contenedor = postgres_arrancado(&mut mundo, "postgres-sucio").await;
+    sembrar_postgres(&mundo, &contenedor, FILAS).await;
+
+    let target = mundo
+        .kesto
+        .crear_target(json!({
+            "name": "e2e-postgres-sucio",
+            "target_type": "postgresql",
+            "container_name": contenedor,
+            "db_user": "postgres",
+            "db_password": CLAVE_DE_LA_BASE,
+            "db_name": BASE,
+        }))
+        .await;
+    let instantanea = copiar_una_vez(
+        &mundo.kesto,
+        &target,
+        &mundo.repositorio,
+        "e2e-postgres-sucio",
+    )
+    .await;
+
+    // El destino se deja limpio: la primera restauración tiene que escribir las tablas.
+    limpiar_postgres(&mundo, &contenedor).await;
+
+    mundo
+        .kesto
+        .restaurar_exigiendo_exito(
+            &instantanea,
+            &mundo.repositorio,
+            true,
+            PLAZO_DE_LA_RESTAURACION,
+        )
+        .await;
+
+    // Y se restaura **otra vez sobre el mismo destino**, sin limpiarlo: las tablas que dejó la
+    // primera siguen ahí y el `CREATE TABLE` del volcado choca con ellas. Con `ON_ERROR_STOP=1` la
+    // sección única falla; sin él, `psql` lo dejaba pasar y terminaba con `0`.
+    let (estado, valor) = mundo
+        .kesto
+        .restaurar(&instantanea, &mundo.repositorio, true)
+        .await;
+    assert!(
+        estado.is_success(),
+        "la segunda restauración tenía que lanzarse y contestó {estado} con {valor}"
+    );
+
+    let ejecucion = valor["data"]["execution_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("la restauración no trajo `execution_id`: {valor}"));
+    let fila = mundo
+        .kesto
+        .esperar_la_restauracion(ejecucion, PLAZO_DE_LA_RESTAURACION)
+        .await;
+
+    assert_eq!(
+        fila["status"], "failed",
+        "restaurar sobre un destino que ya tiene las tablas tenía que fallar: {fila}"
+    );
+
+    let motivo = fila["error_message"].as_str().unwrap_or_default();
+
+    assert!(
+        motivo.contains(&contenedor),
+        "el motivo tenía que nombrar el contenedor del destino: {motivo}"
+    );
+    assert!(
+        !motivo.contains(CLAVE_DE_LA_BASE),
+        "el motivo publica la contraseña de la base: {motivo}"
+    );
+
+    // Así el escenario apunta a #246 y no a un fallo genérico (contenedor caído, `psql` ausente o
+    // precondición `\restrict`): el motivo tiene que traer el error de SQL real de la reejecución.
+    assert!(
+        motivo.contains("already exists") || motivo.contains("filas"),
+        "el motivo tenía que traer el error de SQL de la reejecución (`already exists` o `filas`): {motivo}"
+    );
+
+    mundo.cerrar().await;
+}
+
 /// Los valores que **parecen** un metacomando de cliente y que el ciclo tiene que conservar.
 ///
 /// Son datos, no órdenes: viven en una tabla y tienen que volver a ella byte a byte. Cubren los
