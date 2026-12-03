@@ -19,6 +19,10 @@
 
 - *(auth)* Exponer la versión del binario en la sesión para /ajustes (issue #240)
 
+### Miscellaneous Tasks
+
+- Release v0.22.0
+
 ### Styling
 
 - Apply formatting
