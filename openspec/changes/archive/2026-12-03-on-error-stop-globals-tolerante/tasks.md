@@ -25,7 +25,7 @@
 - [x] 3.2. `cargo clippy --workspace --all-targets -- -D warnings` en verde.
 - [x] 3.3. `cargo test --locked --workspace` en verde (1001 tests, 0 fallos, 48 ignored).
 - [x] 3.4. `just check` en verde (fmt + clippy + test del workspace).
-- [ ] 3.5. E2E global de PostgreSQL: `cargo test --locked --features e2e --test e2e copia_y_restauracion_global_de_postgresql_reparte_cada_base_en_la_suya` en verde. *(Pendiente: lo ejecuta el CI del PR.)*
+- [x] 3.5. E2E global de PostgreSQL: `cargo test --locked --features e2e --test e2e copia_y_restauracion_global_de_postgresql_reparte_cada_base_en_la_suya` en verde. *(Verde en el CI del PR #249: `E2E (docker)` en 22m56s.)*
 - [x] 3.6. E2E de una sola base (si cubre el caso) o comprobación manual contra `postgres:16-alpine`: un error de SQL en el dump de una sola base deja la restauración en `failed`. *(Cubierto por los tests con motor: la sección única lleva los flags y un error de SQL corta la restauración.)*
 
 ## 4. Documentación
@@ -34,9 +34,9 @@
 - [x] 4.2. Actualizar `docs/ARQUITECTURA.md:62`: quitar el «hueco heredado de #175» y describir la decisión por estructura con el tope de 1 MiB.
 - [x] 4.3. Actualizar la cláusula de `ON_ERROR_STOP` de `AGENTS.md:111` (globals sin flags **solo** si el tramo trae frontera; dump de una sola base con flags).
 - [x] 4.4. Escribir `docs/FEATURE-065-on-error-stop-por-estructura.md` (qué es, ficheros, cómo funciona, tope, fail-closed y follow-ups).
-- [ ] 4.5. Auditoría @rust-reviewer sobre el diff.
+- [x] 4.5. Auditoría @rust-reviewer sobre el diff. *(Dos rondas, veredicto final «APTO CON CAMBIOS» con los 4 hallazgos aplicados.)*
 
 ## 5. Cierre
 
-- [ ] 5.1. PR a `development` con `Closes #246` y CI en verde.
+- [x] 5.1. PR a `development` con `Closes #246` y CI en verde. *(#249, merge `bfb40a9`.)*
 - [x] 5.2. `openspec archive 2026-12-03-on-error-stop-globals-tolerante`.
