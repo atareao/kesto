@@ -1,6 +1,6 @@
 # FEATURE-065 — `ON_ERROR_STOP` por estructura: globals tolerante, sección de una sola base estricta
 
-Plan: `plans/PLAN-065.md` · Issue: #246 · Change OpenSpec: `2026-12-03-on-error-stop-globals-tolerante` · Cierra el hueco documentado en `docs/FEATURE-064-fix-argv-on-error-stop.md`
+Plan: `plans/PLAN-065-COMPLETED.md` · Issue: #246 · Change OpenSpec: `2026-12-03-on-error-stop-globals-tolerante` · Cierra el hueco documentado en `docs/FEATURE-064-fix-argv-on-error-stop.md`
 
 ## Qué es
 
@@ -27,9 +27,9 @@ Hasta #246 esa excepción se decidía **por posición** —la primera sección s
 ## Verificación
 
 - `just check` en verde: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` y `cargo test --locked --workspace`.
-- Suite del workspace: **1001 tests, 0 fallos, 48 ignored**.
+- Suite del workspace: **1005 tests, 0 fallos, 48 ignored**.
 - Tests con motor contra podman (`DOCKER_HOST` al socket de podman, `KESTO_MASTER_KEY` de relleno ≥ 32 caracteres): **18 passed**, incluidos los dos que registran el argv por sección.
-- **E2E global de PostgreSQL pendiente de CI**: `copia_y_restauracion_global_de_postgresql_reparte_cada_base_en_la_suya` es el escenario que destapó el intento de inyectar los flags en globals; se confirma en el PR.
+- **E2E global de PostgreSQL verde en el CI del PR #249** (`E2E (docker)`, 22m56s): `copia_y_restauracion_global_de_postgresql_reparte_cada_base_en_la_suya` pasa con el error de SQL real; es el escenario que destapó el intento de inyectar los flags en globals.
 
 ## Variables/config
 
@@ -37,7 +37,7 @@ Ninguna: sin cambios de API, esquema SQLite, configuración ni panel. El único 
 
 ## Despliegue
 
-Pendiente: entra con el PR de `feature/246-on-error-stop-single-dump` a `development`. Sin migraciones ni cambios de configuración; no requiere intervención del operador.
+Entregado: entró con el PR #249 (`feature/246-on-error-stop-single-dump` → `development`, merge `bfb40a9`). Sin migraciones ni cambios de configuración; no requiere intervención del operador.
 
 ## Decisiones
 

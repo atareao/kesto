@@ -3,7 +3,8 @@
 Issue de entrada: #246 (https://github.com/atareao/kesto/issues/246), asignado a atareao.
 Change OpenSpec: `2026-12-03-on-error-stop-globals-tolerante`.
 Rama: `feature/246-on-error-stop-single-dump`.
-Estado: implementado y verificado en local; pendiente PR y auditoría.
+PR: #249 (merge `bfb40a9` a `development`, 2026-12-03).
+Estado: completado.
 
 ## Objetivo
 
@@ -40,15 +41,18 @@ La clasificación sale de la **estructura** del volcado, no de la posición ni d
 - [x] T10. Verificación — tests con motor contra podman en verde (18 passed).
 - [x] T11. Docs — delta aplicado a `openspec/specs/restauracion/spec.md` (política, porqué y los cuatro escenarios, en las dos copias del bloque duplicado).
 - [x] T12. Docs — `docs/ARQUITECTURA.md:62` y la cláusula de `AGENTS.md:111` actualizados a la política por estructura; `docs/FEATURE-065-on-error-stop-por-estructura.md`.
-- [ ] T13. PR `feature/246-on-error-stop-single-dump` → `development` con `Closes #246` y CI en verde.
-- [ ] T14. Auditoría @rust-reviewer del diff.
+- [x] T13. PR `feature/246-on-error-stop-single-dump` → `development` con `Closes #246` y CI en verde (#249, merge `bfb40a9`; CI entero verde, incluido `E2E (docker)` en 22m56s).
+- [x] T14. Auditoría @rust-reviewer del diff: dos rondas, veredicto final «APTO CON CAMBIOS» con los 4 hallazgos aplicados —composición del tramo sin copia + pruebas puras del camino de bytes, cota real del tope + línea en curso, e2e con el error de SQL real, delta archivado máquina-legible—.
 
 ## Verificación
 
 - `just check` en verde: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` y `cargo test --locked --workspace`.
-- Suite del workspace: **1001 tests, 0 fallos, 48 ignored**.
+- Suite del workspace: **1005 tests, 0 fallos, 48 ignored**.
 - Tests con motor contra podman (`DOCKER_HOST` al socket de podman, `KESTO_MASTER_KEY` de relleno): **18 passed**, incluidos los dos de `ON_ERROR_STOP` por sección.
-- **E2E global de PostgreSQL pendiente de CI**: `copia_y_restauracion_global_de_postgresql_reparte_cada_base_en_la_suya` (`--features e2e`) es el escenario que destapó el intento 1; se confirma en el PR.
+- `just check-spec` en verde (change proposal activo durante el desarrollo).
+- **CI del PR #249 todo en verde**, incluido `E2E (docker)` en **22m56s**: `copia_y_restauracion_global_de_postgresql_reparte_cada_base_en_la_suya` pasa con el error de SQL real.
+- `openspec validate --specs`: **27/27** válidos.
+- `openspec validate --archived` del change: válido, sin «No deltas found».
 
 ## Riesgos
 
