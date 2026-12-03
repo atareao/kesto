@@ -29,8 +29,8 @@ use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use crate::api::contenido;
-use crate::api::extract::Json;
-use crate::api::response::{ApiResponse, Data};
+use crate::api::extract::{Json, Query};
+use crate::api::response::{ApiResponse, Data, PaginatedResponse};
 use crate::db::entities::{AltaDeToken, Scope, TokenDeApi};
 use crate::error::AppError;
 use crate::state::AppState;
@@ -74,7 +74,53 @@ pub struct AltaDeTokenDelCable {
     pub expires_at: Option<String>,
 }
 
-/// La vista del listado: **sin** el valor en claro ni el hash.
+/// Parámetros de consulta para listados paginados.
+///
+/// `limit` por defecto `50`, tope `200`; `offset` por defecto `0`. Valida que `limit` esté en
+/// `1..=200` y que `offset` no sea negativo; devuelve `400` en caso contrario.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsultaDelCable {
+    /// Cuántas filas devolver como máximo.
+    #[serde(default)]
+    pub limit: Option<i64>,
+    /// Cuántas filas saltar.
+    #[serde(default)]
+    pub offset: Option<i64>,
+}
+
+/// Límite de paginación por defecto.
+const LIMITE_POR_DEFECTO: i64 = 50;
+
+/// Límite máximo de paginación.
+const LIMITE_MAXIMO: i64 = 200;
+
+impl ConsultaDelCable {
+    /// Valida la paginación y la resuelve a sus dos números, o contesta `400` nombrando el campo.
+    pub fn paginacion(&self) -> Result<(i64, i64), AppError> {
+        let limite = match self.limit {
+            Some(valor) if !(1..=LIMITE_MAXIMO).contains(&valor) => {
+                return Err(AppError::InvalidInput(format!(
+                    "el campo `limit` de la consulta tiene que ser un número entre 1 y {LIMITE_MAXIMO}"
+                )));
+            }
+            Some(valor) => valor,
+            None => LIMITE_POR_DEFECTO,
+        };
+
+        let desplazamiento = match self.offset {
+            Some(valor) if valor < 0 => {
+                return Err(AppError::InvalidInput(
+                    "el campo `offset` de la consulta no puede ser negativo".to_owned(),
+                ));
+            }
+            Some(valor) => valor,
+            None => 0,
+        };
+
+        Ok((limite, desplazamiento))
+    }
+}
 ///
 /// No tiene dónde ponerlos —no hay campo—, que es la garantía más fuerte que se puede dar: una
 /// estructura que no los lleva no puede publicarlos por descuido.
@@ -298,7 +344,10 @@ pub async fn alta(
 }
 
 /// `GET /api/v1/tokens` — lista los tokens, **sin** el valor en claro ni el hash.
-pub async fn listado(State(estado): State<AppState>) -> Result<ApiResponse, AppError> {
+pub async fn listado(
+    State(estado): State<AppState>,
+    Query(consulta): Query<ConsultaDelCable>,
+) -> Result<ApiResponse, AppError> {
     let filas = estado.db.tokens.listar().await?;
 
     let vistas: Vec<TokenDelCable> = filas
@@ -306,10 +355,27 @@ pub async fn listado(State(estado): State<AppState>) -> Result<ApiResponse, AppE
         .map(TokenDelCable::desde)
         .collect::<Result<_, _>>()?;
 
+    let (limite, desplazamiento) = consulta.paginacion()?;
+    let total = vistas.len() as i64;
+    let pagina: Vec<serde_json::Value> = vistas
+        .into_iter()
+        .skip(desplazamiento as usize)
+        .take(limite as usize)
+        .map(|vista| {
+            serde_json::to_value(vista)
+                .map_err(|e| AppError::Other(format!("error serializando: {e}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
     Ok(ApiResponse::new(
         StatusCode::OK,
         "tokens listados",
-        contenido(&vistas)?,
+        Data::Paginated(PaginatedResponse::new(
+            pagina,
+            total,
+            limite,
+            desplazamiento,
+        )),
     ))
 }
 
@@ -477,9 +543,14 @@ mod tests {
         assert_eq!(listado.status(), StatusCode::OK);
 
         let cuerpo = body_json(listado).await;
-        let filas = cuerpo["data"].as_array().expect("el listado es un array");
+        let filas = cuerpo["data"]["items"]
+            .as_array()
+            .expect("el listado es un array");
 
         assert_eq!(filas.len(), 1);
+        assert_eq!(cuerpo["data"]["total"], 1);
+        assert_eq!(cuerpo["data"]["limit"], 50);
+        assert_eq!(cuerpo["data"]["offset"], 0);
         assert!(filas[0]["id"].is_string(), "falta el identificador");
         assert_eq!(filas[0]["name"], "agente-de-prueba");
         assert_eq!(filas[0]["scopes"], serde_json::json!(["run"]));
