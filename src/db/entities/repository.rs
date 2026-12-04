@@ -80,6 +80,41 @@ pub struct Repositorio {
     pub health_detail: Option<String>,
 }
 
+/// Fila del **listado** de `repositories`: los campos no secretos y dos booleanos.
+///
+/// Es lo que devuelve [`Repositorios::listar_resumen`], y existe por coste: desde el
+/// change `kdf-persisted-salt` el descifrado deriva una clave con Argon2id —decenas de
+/// milisegundos y 19 MiB por valor—, así que descifrar la tabla entera para un listado
+/// que solo necesita saber **si hay** secreto bloquea un worker de Tokio de más. Este
+/// tipo no lleva [`Clave`] ni `SecretString`: el sí/no lo calcula SQLite.
+#[derive(Debug, Clone)]
+pub struct RepositorioListado {
+    /// UUIDv4 en forma canónica con guiones.
+    pub id: Uuid,
+    /// Nombre del repositorio.
+    pub name: String,
+    /// Endpoint del servicio S3.
+    pub endpoint: String,
+    /// Cubo de destino.
+    pub bucket: String,
+    /// Región del cubo.
+    pub region: String,
+    /// Identificador público de la credencial.
+    pub access_key_id: String,
+    /// Si la columna `secret_access_key` guarda algo. **No** se descifra para saberlo.
+    pub has_secret_access_key: bool,
+    /// Si la columna `passphrase` guarda algo. **No** se descifra para saberlo.
+    pub has_passphrase: bool,
+    /// Fecha de alta, en UTC.
+    pub created_at: OffsetDateTime,
+    /// Desenlace de la última comprobación de salud; `None` es «desconocido».
+    pub health: Option<SaludDeRepositorio>,
+    /// Cuándo se hizo esa comprobación, en UTC; `None` mientras no se haya hecho.
+    pub health_checked_at: Option<OffsetDateTime>,
+    /// Motivo acotado de esa comprobación; `None` si no hay nada que contar.
+    pub health_detail: Option<String>,
+}
+
 /// Los datos de un alta. **Sin `id`**: lo genera la capa de acceso.
 #[derive(Debug, Clone)]
 pub struct AltaDeRepositorio {
@@ -128,6 +163,19 @@ const SQL_LEER: &str = "SELECT id, name, endpoint, bucket, region, access_key_id
 /// entre dos llamadas seguidas dejaría de ser estable. El `id` es el desempate.
 const SQL_LISTAR: &str = "SELECT id, name, endpoint, bucket, region, access_key_id, secret_access_key, \
      passphrase, created_at, health, health_checked_at, health_detail FROM repositories \
+     ORDER BY created_at, id";
+
+/// Listado **sin los sobres**: los dos secretos se reducen a un sí/no en SQL.
+///
+/// Es la consulta de [`Repositorios::listar_resumen`], y no trae `secret_access_key` ni
+/// `passphrase` —solo si guardan algo— para que listar no derive claves con Argon2id. El
+/// `COALESCE(...) <> ''` reproduce la semántica del mapeo con descifrado
+/// (`Some(secreto) && !secreto.expose().is_empty()`): no basta `IS NOT NULL`, porque la
+/// cadena vacía también significa «no hay secreto».
+const SQL_LISTAR_RESUMEN: &str = "SELECT id, name, endpoint, bucket, region, access_key_id, \
+     COALESCE(secret_access_key, '') <> '' AS has_secret_access_key, \
+     COALESCE(passphrase, '') <> '' AS has_passphrase, \
+     created_at, health, health_checked_at, health_detail FROM repositories \
      ORDER BY created_at, id";
 
 /// Alta de un repositorio, devolviendo la fila tal y como quedó.
@@ -243,6 +291,22 @@ impl Repositorios {
             .iter()
             .map(|fila| desde_fila(fila, &self.clave))
             .collect()
+    }
+
+    /// Lista los repositorios **sin descifrar** sus secretos.
+    ///
+    /// Es el camino de lectura de los listados —el panel solo necesita saber **si hay**
+    /// credencial y passphrase, y eso lo contesta SQLite—, y existe porque descifrar
+    /// cuesta: Argon2id deriva una clave por valor desde `kdf-persisted-salt`, así que
+    /// [`listar`](Self::listar) sobre toda la tabla bloquea un worker de Tokio. Quien
+    /// necesite el claro —hablar con el destino— sigue usando [`listar`](Self::listar).
+    pub async fn listar_resumen(&self) -> Result<Vec<RepositorioListado>, DbError> {
+        let filas = sqlx::query(SQL_LISTAR_RESUMEN)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(error_de_consulta(SQL_LISTAR_RESUMEN))?;
+
+        filas.iter().map(desde_fila_resumen).collect()
     }
 
     /// Actualiza la fila **entera** y devuelve si existía.
@@ -364,6 +428,41 @@ where
             consulta: CONSULTA_MAPEO,
             causa,
         })
+}
+
+/// Mapea una fila del **listado** a [`RepositorioListado`], sin `Clave` y sin descifrar.
+///
+/// Espera las columnas de [`SQL_LISTAR_RESUMEN`]: los dos booleanos llegan ya calculados
+/// por SQLite, así que aquí no se toca ningún sobre. Es la puerta que impide que el
+/// listado vuelva a costar una derivación Argon2id por fila y por secreto.
+fn desde_fila_resumen(fila: &SqliteRow) -> Result<RepositorioListado, DbError> {
+    Ok(RepositorioListado {
+        id: identificador_de_fila(fila)?,
+        name: columna(fila, "name")?,
+        endpoint: columna(fila, "endpoint")?,
+        bucket: columna(fila, "bucket")?,
+        region: columna(fila, "region")?,
+        access_key_id: columna(fila, "access_key_id")?,
+        has_secret_access_key: columna(fila, "has_secret_access_key")?,
+        has_passphrase: columna(fila, "has_passphrase")?,
+        created_at: columna(fila, "created_at")?,
+        health: columna(fila, "health")?,
+        health_checked_at: columna(fila, "health_checked_at")?,
+        health_detail: columna(fila, "health_detail")?,
+    })
+}
+
+/// Lee el `id` de una fila y lo convierte a `Uuid`, conservando la causa si no lo es.
+///
+/// El identificador viaja como `TEXT` con guiones, así que la conversión es del mapeo y
+/// no de `sqlx`. Su error no es un `sqlx::Error`, y envolverlo en `sqlx::Error::Decode`
+/// es lo que lo hace viajar por `DbError::Consulta` con la causa intacta.
+fn identificador_de_fila(fila: &SqliteRow) -> Result<Uuid, DbError> {
+    let id = columna::<String>(fila, "id")?;
+    Uuid::parse_str(&id).map_err(|causa| DbError::Consulta {
+        consulta: CONSULTA_MAPEO,
+        causa: sqlx::Error::Decode(Box::new(causa)),
+    })
 }
 
 /// Mapea una fila de `repositories` a la entidad, **descifrando** sus dos secretos.
@@ -1650,5 +1749,89 @@ mod tests {
                 "el fallo debe llegar como error de cifrado, no como otro ({marca}): {error}"
             );
         }
+    }
+
+    /// El listado **sin descifrado** calcula los dos booleanos en SQL y no abre ningún sobre.
+    ///
+    /// Es la mitad de disponibilidad de `kdf-persisted-salt`: una fila con un sobre
+    /// **corrupto** se resume sin fallar —porque el listado no descifra—, y `has_*`
+    /// conserva la semántica del mapeo: con valor guardado, `true`; con la cadena vacía,
+    /// `false`. Se afirma de paso que [`Repositorios::listar`] **sí** falla con ese mismo
+    /// sobre, que es lo que demuestra que el dato está de verdad roto y que el camino
+    /// nuevo es el que no lo toca.
+    #[tokio::test]
+    async fn el_listado_resumen_no_descifra_y_calcula_los_booleanos() {
+        let (_directorio, pool, repositorios) = capa().await;
+
+        let con_sobre_corrupto = Uuid::new_v4();
+        let con_vacios = Uuid::new_v4();
+
+        for (id, nombre, secreto_guardado, passphrase_guardada) in [
+            (
+                con_sobre_corrupto,
+                "repo-resumen-con",
+                "v2:no-es-base64:no-es-base64:no-es-base64",
+                "v2:tampoco:es:base64",
+            ),
+            (con_vacios, "repo-resumen-vacio", "", ""),
+        ] {
+            sqlx::query(
+                "INSERT INTO repositories (id, name, endpoint, bucket, region, access_key_id, \
+                 secret_access_key, passphrase) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )
+            .bind(id.hyphenated().to_string())
+            .bind(nombre)
+            .bind("https://s3.example.test/resumen")
+            .bind("cubo-resumen")
+            .bind("eu-west-1")
+            .bind("AKIAIOSFODNN7EXAMPLE")
+            .bind(secreto_guardado)
+            .bind(passphrase_guardada)
+            .execute(&pool)
+            .await
+            .expect("la inserción directa no puede fallar");
+        }
+
+        // El sobre corrupto **está roto**: el camino que descifra falla con él.
+        assert!(
+            repositorios.listar().await.is_err(),
+            "el sobre corrupto tendría que romper el listado que descifra"
+        );
+
+        // El resumen, en cambio, no abre nada y contesta los dos booleanos.
+        let filas = repositorios
+            .listar_resumen()
+            .await
+            .expect("el listado sin descifrado no puede fallar por un sobre corrupto");
+
+        assert_eq!(filas.len(), 2, "el resumen tiene que traer las dos filas");
+
+        let con = filas
+            .iter()
+            .find(|fila| fila.id == con_sobre_corrupto)
+            .expect("la fila con sobre corrupto tiene que estar en el resumen");
+
+        assert!(
+            con.has_secret_access_key,
+            "una columna con valor guardado tiene que decir que hay secreto"
+        );
+        assert!(
+            con.has_passphrase,
+            "una columna con valor guardado tiene que decir que hay passphrase"
+        );
+
+        let sin = filas
+            .iter()
+            .find(|fila| fila.id == con_vacios)
+            .expect("la fila con los campos vacíos tiene que estar en el resumen");
+
+        assert!(
+            !sin.has_secret_access_key,
+            "la cadena vacía significa «no hay secreto», no un secreto vacío"
+        );
+        assert!(
+            !sin.has_passphrase,
+            "la cadena vacía significa «no hay passphrase», no una passphrase vacía"
+        );
     }
 }

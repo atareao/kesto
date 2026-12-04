@@ -39,10 +39,12 @@ pub use execution::{
     PaginaDeEjecuciones,
 };
 pub use job::{AltaDeTarea, Tarea, Tareas};
-pub use repository::{AltaDeRepositorio, Repositorio, Repositorios, SaludDeRepositorio};
+pub use repository::{
+    AltaDeRepositorio, Repositorio, RepositorioListado, Repositorios, SaludDeRepositorio,
+};
 pub use restauracion::{
     AltaDeRestauracion, FiltroDeRestauraciones, PaginaDeRestauraciones, Restauracion,
     RestauracionListada, Restauraciones,
 };
 pub use sesion_revocada::SesionesRevocadas;
-pub use target::{AltaDeTarget, Target, Targets, TipoDeTarget};
+pub use target::{AltaDeTarget, Target, TargetListado, Targets, TipoDeTarget};

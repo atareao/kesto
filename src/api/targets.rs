@@ -34,7 +34,7 @@ use crate::api::contenido;
 use crate::api::extract::Json;
 use crate::api::response::{ApiResponse, Data, PaginatedResponse};
 use crate::api::texto;
-use crate::db::entities::{AltaDeTarget, Target, TipoDeTarget};
+use crate::db::entities::{AltaDeTarget, Target, TargetListado, TipoDeTarget};
 use crate::engine::frontera::{self, FronteraError};
 use crate::error::AppError;
 use crate::secret::SecretString;
@@ -190,6 +190,28 @@ impl TargetDelCable {
                 .db_password
                 .as_ref()
                 .is_some_and(|secreto| !secreto.expose().is_empty()),
+            db_name: fila.db_name.clone(),
+            host_path: fila.host_path.clone(),
+            db_path: fila.db_path.clone(),
+            created_at: fila.created_at.format(&Rfc3339).map_err(|error| {
+                AppError::Other(format!("la fecha de la fila no se pudo formatear: {error}"))
+            })?,
+        })
+    }
+
+    /// Vuelca una fila del **listado** —sin contraseña descifrada— en su forma del cable.
+    ///
+    /// El listado no descifra nada: `has_db_password` llega ya calculado por SQLite, y por
+    /// eso esta puerta no recibe una fila de la entidad sino su resumen. El JSON es
+    /// **idéntico** al de [`desde`](Self::desde): mismos campos y mismo orden.
+    fn desde_listado(fila: &TargetListado) -> Result<Self, AppError> {
+        Ok(Self {
+            id: fila.id.hyphenated().to_string(),
+            name: fila.name.clone(),
+            target_type: texto_del_tipo(fila.target_type).to_owned(),
+            container_name: fila.container_name.clone(),
+            db_user: fila.db_user.clone(),
+            has_db_password: fila.has_db_password,
             db_name: fila.db_name.clone(),
             host_path: fila.host_path.clone(),
             db_path: fila.db_path.clone(),
@@ -471,11 +493,12 @@ pub async fn listado(
 ) -> Result<ApiResponse, AppError> {
     let (limite, desplazamiento) = consulta.paginacion()?;
 
-    let filas = state.db.targets.listar().await?;
+    // El listado **no descifra**: pide el resumen con el booleano ya calculado por SQLite.
+    let filas = state.db.targets.listar_resumen().await?;
 
     let vistas: Vec<TargetDelCable> = filas
         .iter()
-        .map(TargetDelCable::desde)
+        .map(TargetDelCable::desde_listado)
         .collect::<Result<_, _>>()?;
 
     let total = vistas.len() as i64;
@@ -2589,6 +2612,62 @@ mod tests {
         assert_eq!(
             total, 3,
             "el `total` tiene que ser el número de filas sin paginar (3), y fue {total}: {cuerpo}"
+        );
+    }
+
+    /// **Regresión de disponibilidad**: el listado **no descifra** la contraseña.
+    ///
+    /// Desde `kdf-persisted-salt` cada descifrado deriva una clave con Argon2id —19 MiB y
+    /// decenas de milisegundos—, así que un listado que descifrara cada fila antes de
+    /// paginar bloquearía un worker de Tokio. La prueba siembra una fila con un sobre
+    /// **corrupto**: el camino que descifra revienta con ella —lo afirma la prueba de la
+    /// capa de acceso—, mientras el listado tiene que contestar `200` con
+    /// `has_db_password` correcto. Es lo que impide que alguien
+    /// vuelva a meter el descifrado en el camino de lectura del panel.
+    #[tokio::test]
+    async fn el_listado_de_targets_no_descifra_la_contrasena() {
+        let (directorio, pool, clave) = base_con_clave().await;
+
+        sqlx::query(
+            "INSERT INTO backup_targets (id, name, target_type, container_name, db_user, \
+             db_password, db_name) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )
+        .bind(uuid::Uuid::new_v4().hyphenated().to_string())
+        .bind("target-regresion-listado")
+        .bind("mariadb")
+        .bind("contenedor-de-pruebas")
+        .bind("usuario-de-pruebas")
+        .bind("v2:no-es-base64:no-es-base64:no-es-base64")
+        .bind("base-de-pruebas")
+        .execute(&pool)
+        .await
+        .expect("la inserción directa de la fila corrupta no puede fallar");
+
+        let router = api_router(estado_de_prueba(
+            config_con_dsn(&directorio.dsn()),
+            EstadoDeBase::nuevo(pool, Arc::clone(&clave)),
+        ));
+
+        let respuesta = get(router, "/api/v1/targets").await;
+        let status = respuesta.status();
+        let cuerpo = body_json(respuesta).await;
+
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "el listado no puede descifrar: un sobre corrupto no lo tumba, y contestó {status} \
+             con {cuerpo}"
+        );
+
+        let items = cuerpo["data"]["items"]
+            .as_array()
+            .expect("el listado tiene que traer un array en `data.items`");
+
+        assert_eq!(items.len(), 1, "tiene que listarse la única fila: {cuerpo}");
+
+        assert_eq!(
+            items[0]["has_db_password"], true,
+            "la fila guarda un valor, así que hay contraseña: {cuerpo}"
         );
     }
 }

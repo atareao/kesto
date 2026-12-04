@@ -36,7 +36,7 @@ use crate::api::extract::Json;
 use crate::api::response::{ApiResponse, Data, PaginatedResponse};
 use crate::api::texto;
 use crate::api::{contenido, del_motor, del_motor_en_el_alta};
-use crate::db::entities::{AltaDeRepositorio, Repositorio, SaludDeRepositorio};
+use crate::db::entities::{AltaDeRepositorio, Repositorio, RepositorioListado, SaludDeRepositorio};
 use crate::error::AppError;
 use crate::rustic::{Acceso, PuestaEnMarcha};
 use crate::secret::SecretString;
@@ -198,10 +198,27 @@ pub struct SaludComprobadaDelCable {
 impl SaludComprobadaDelCable {
     /// Vuelca los tres campos de salud de una fila en su forma del cable.
     fn desde(fila: &Repositorio) -> Result<Self, AppError> {
+        Self::con(
+            fila.health,
+            fila.health_checked_at,
+            fila.health_detail.clone(),
+        )
+    }
+
+    /// Arma la vista de salud desde sus tres piezas, ya sueltas.
+    ///
+    /// Es el sitio único donde se decide cómo se llama cada estado y cómo viaja el nulo:
+    /// lo usan tanto la fila completa —el detalle, el alta y la edición— como el resumen
+    /// del listado, que **no** descifra secretos y por eso llega por otro tipo.
+    fn con(
+        health: Option<SaludDeRepositorio>,
+        health_checked_at: Option<OffsetDateTime>,
+        health_detail: Option<String>,
+    ) -> Result<Self, AppError> {
         Ok(Self {
-            health: texto_de_la_salud(fila.health).to_owned(),
-            health_checked_at: fecha_del_cable(fila.health_checked_at)?,
-            health_detail: fila.health_detail.clone(),
+            health: texto_de_la_salud(health).to_owned(),
+            health_checked_at: fecha_del_cable(health_checked_at)?,
+            health_detail,
         })
     }
 }
@@ -312,6 +329,32 @@ impl RepositorioDelCable {
                 AppError::Other(format!("la fecha de la fila no se pudo formatear: {error}"))
             })?,
             salud: SaludComprobadaDelCable::desde(fila)?,
+        })
+    }
+
+    /// Vuelca una fila del **listado** —sin secretos descifrados— en su forma del cable.
+    ///
+    /// El listado no descifra nada: los dos booleanos llegan ya calculados por SQLite, y
+    /// por eso esta puerta no recibe una fila de la entidad sino su resumen. El JSON es
+    /// **idéntico** al de [`desde`](Self::desde): mismos campos y mismo orden.
+    fn desde_resumen(fila: &RepositorioListado) -> Result<Self, AppError> {
+        Ok(Self {
+            id: fila.id.hyphenated().to_string(),
+            name: fila.name.clone(),
+            endpoint: fila.endpoint.clone(),
+            bucket: fila.bucket.clone(),
+            region: fila.region.clone(),
+            access_key_id: fila.access_key_id.clone(),
+            has_secret_access_key: fila.has_secret_access_key,
+            has_passphrase: fila.has_passphrase,
+            created_at: fila.created_at.format(&Rfc3339).map_err(|error| {
+                AppError::Other(format!("la fecha de la fila no se pudo formatear: {error}"))
+            })?,
+            salud: SaludComprobadaDelCable::con(
+                fila.health,
+                fila.health_checked_at,
+                fila.health_detail.clone(),
+            )?,
         })
     }
 }
@@ -471,11 +514,14 @@ pub async fn listado(
 ) -> Result<ApiResponse, AppError> {
     let (limite, desplazamiento) = consulta.paginacion()?;
 
-    let filas = state.db.repositorios.listar().await?;
+    // El listado **no descifra**: pide el resumen con los dos booleanos ya calculados por
+    // SQLite. Descifrar cada fila cuesta una derivación Argon2id, y el panel refresca este
+    // endpoint con frecuencia.
+    let filas = state.db.repositorios.listar_resumen().await?;
 
     let vistas: Vec<RepositorioDelCable> = filas
         .iter()
-        .map(RepositorioDelCable::desde)
+        .map(RepositorioDelCable::desde_resumen)
         .collect::<Result<_, _>>()?;
 
     let total = vistas.len() as i64;
@@ -3824,6 +3870,68 @@ mod tests {
             respuesta_edita.status(),
             StatusCode::BAD_REQUEST,
             "editar con endpoint inseguro sin permiso ha de contestar 400"
+        );
+    }
+
+    /// **Regresión de disponibilidad**: el listado **no descifra** los secretos.
+    ///
+    /// Desde `kdf-persisted-salt` cada descifrado deriva una clave con Argon2id —19 MiB y
+    /// decenas de milisegundos—, así que un listado que descifrara cada fila antes de
+    /// paginar bloquearía un worker de Tokio y crecería con el tamaño de la tabla. La
+    /// prueba siembra una fila con un sobre **corrupto**: el camino que descifra revienta
+    /// con ella —lo afirma la prueba de la capa de acceso, que usa el mismo sobre—,
+    /// mientras el listado tiene que contestar `200` con los booleanos correctos. Es lo
+    /// que impide que alguien vuelva a meter el descifrado en el camino de lectura del
+    /// panel.
+    #[tokio::test]
+    async fn el_listado_de_repositorios_no_descifra_los_secretos() {
+        let (directorio, pool, clave) = base_con_clave().await;
+
+        sqlx::query(
+            "INSERT INTO repositories (id, name, endpoint, bucket, region, access_key_id, \
+             secret_access_key, passphrase) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )
+        .bind(Uuid::new_v4().hyphenated().to_string())
+        .bind("repo-regresion-listado")
+        .bind("https://s3.example.test/repo-regresion")
+        .bind("cubo-regresion")
+        .bind("eu-west-1")
+        .bind("AKIAIOSFODNN7EXAMPLE")
+        .bind("v2:no-es-base64:no-es-base64:no-es-base64")
+        .bind("v2:tampoco:es:base64")
+        .execute(&pool)
+        .await
+        .expect("la inserción directa de la fila corrupta no puede fallar");
+
+        let router = api_router(estado_de_prueba(
+            config_con_dsn(&directorio.dsn()),
+            EstadoDeBase::nuevo(pool, Arc::clone(&clave)),
+        ));
+
+        let respuesta = get(router, "/api/v1/repositories").await;
+        let status = respuesta.status();
+        let cuerpo = body_json(respuesta).await;
+
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "el listado no puede descifrar: un sobre corrupto no lo tumba, y contestó {status} \
+             con {cuerpo}"
+        );
+
+        let items = cuerpo["data"]["items"]
+            .as_array()
+            .expect("el listado tiene que traer un array en `data.items`");
+
+        assert_eq!(items.len(), 1, "tiene que listarse la única fila: {cuerpo}");
+
+        assert_eq!(
+            items[0]["has_secret_access_key"], true,
+            "la fila guarda un valor, así que hay secreto: {cuerpo}"
+        );
+        assert_eq!(
+            items[0]["has_passphrase"], true,
+            "la fila guarda un valor, así que hay passphrase: {cuerpo}"
         );
     }
 }
