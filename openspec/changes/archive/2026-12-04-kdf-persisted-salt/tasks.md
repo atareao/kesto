@@ -80,5 +80,5 @@ Change: `kdf-persisted-salt` | Issue: #169 | Spec: `openspec/specs/secrets/spec.
 - [x] 9.1 `just check-all` en verde (backend, scripts, panel).
 - [x] 9.2 `docs/FEATURE-066-kdf-persisted-salt.md` (siguiente número libre en `docs/`).
 - [x] 9.3 Renombrar este plan a `plans/PLAN-066-COMPLETED.md` con `git mv`.
-- [ ] 9.4 PR a `development` con `Closes #169`.
+- [x] 9.4 PR a `development` con `Closes #169`.
 - [x] 9.5 `openspec archive kdf-persisted-salt`.
