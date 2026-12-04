@@ -81,7 +81,7 @@ Tabla completa (nombres, defectos, obligatoriedad) en `docs/ENTORNO.md`. Lo que 
 
 ## Cifrado en reposo
 
-Los tres secretos del §3 —`repositories.secret_access_key`, `repositories.passphrase` y `backup_targets.db_password`— se guardan **cifrados**: el sobre `v1:<nonce>:<cifrado>` con AES-256-GCM y **nonce aleatorio por valor**, y la clave se deriva de `KESTO_MASTER_KEY` con HKDF-SHA256 y la etiqueta constante `kesto/secrets/v1` (que **no** es configurable): **rotar `KESTO_MASTER_KEY` deja ilegibles los secretos ya guardados**.
+Los tres secretos del §3 —`repositories.secret_access_key`, `repositories.passphrase` y `backup_targets.db_password`— se guardan **cifrados**: el sobre `v2:<sal>:<nonce>:<cifrado>` con AES-256-GCM, **nonce aleatorio por valor** y la clave derivada de `KESTO_MASTER_KEY` con **Argon2id** (m=19456 KiB, t=2, p=1, salida 32 bytes, versión 0x13) y una **sal aleatoria de 16 bytes por valor** persistida en el sobre; el AEAD autentica además el AAD constante `kesto/secrets/v2`. Los sobres legacy `v1:<nonce>:<cifrado>` —HKDF-SHA256 con la etiqueta `kesto/secrets/v1`, sin AAD— se **siguen leyendo** y `cifrar` escribe siempre `v2:`, así que la migración es perezosa por escritura. Ninguna etiqueta ni parámetro de la KDF es configurable por entorno: **rotar `KESTO_MASTER_KEY` deja ilegibles los secretos ya guardados** (`v1:` y `v2:`), y la rotación es una operación con plan (re-cifrar), no un cambio de variable.
 
 ## Modo de desarrollo (sin OIDC)
 
