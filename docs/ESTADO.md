@@ -26,3 +26,11 @@ Orquestador ligero de backups dentro de un contenedor: extrae dumps de MariaDB/P
 - Los listados de `repositories` y `targets` dejan de descifrar: los booleanos `has_*` se calculan en SQL, porque Argon2id convertía cada carga del panel en O(filas) derivaciones de 19 MiB.
 - `db::crypto::tests` en verde (31 tests), con vector known-answer de Argon2id verificado de forma independiente con el CLI `argon2`. Las pruebas derivan con parámetros baratos (m=64 KiB, t=1) para no pagar 19 MiB por derivación; los de producción los fijan un test y el vector.
 - Pendiente: PR a `development`; cierre de #169; archivado del change `kdf-persisted-salt`.
+
+## 2026-12-05 — Alerta Dependabot #4 (rsa 0.9.10) aceptada y en seguimiento (#260)
+- Release **v0.23.4** publicado (GitHub Release, crates.io, imagen multi-arch). `main` == `development`; ramas Dependabot huérfanas de los PR cerrados #254/#257/#259 eliminadas (local y remoto).
+- Única alerta de Dependabot abierta: **#4** (`rsa 0.9.10`, severidad media, RUSTSEC-2023-0071). Es una dependencia **transitiva**: `rustic_backend 0.8.0 → opendal 0.59.5 → reqsign-azure-storage 3.3.0 → rsa ^0.9.2`. `jsonwebtoken 12.0.0` ya usa `rsa 0.10.0` en su rama.
+- Sin fix upstream disponible: el parche (`rsa 0.10`) solo existe en `reqsign 4.0.0`, que opendal aún no adopta (`opendal-core 0.59.5` fija `reqsign-core ^3.2.0`). No se puede desactivar por features: la feature `opendal` de `rustic_backend` habilita los servicios Azure (`services-azblob`, `services-azdls`, `services-azfile`) y `rsa` en `reqsign-azure-storage` **no** es opcional.
+- Riesgo **aceptado en `deny.toml`** (entrada `RUSTSEC-2023-0071` en `[advisories].ignore`): el Marvin Attack es de **descifrado** PKCS#1 v1.5 con clave privada y Kesto solo **verifica firmas RS256 con la clave pública** (`src/auth/oidc.rs`); nunca descifra ciphertext controlado por el atacante.
+- Decisión: la alerta #4 se mantiene **abierta a propósito** hasta que opendal suba a reqsign 4.x (o mueva rsa a ≥ 0.10). Se retirará la entrada de `deny.toml` en el mismo PR del bump. Seguimiento: **issue #260**.
+
