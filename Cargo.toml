@@ -225,8 +225,8 @@ base64 = "0.22.1"
 # `bollard` y solo el binario `kesto-motor`, que es el único que monta el socket
 # del daemon, activa esta dependencia.
 bollard = { version = "0.18.1", optional = true }
-rustic_core = "0.13.0"
-rustic_backend = { version = "0.7.0", default-features = false, features = ["opendal"] }
+rustic_core = "0.14.0"
+rustic_backend = { version = "0.8.0", default-features = false, features = ["opendal"] }
 futures-util = "0.3.34"
 
 # Static panel (ui-panel): the compiled `ui/dist` is served by the same binary, so the
