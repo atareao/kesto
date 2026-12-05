@@ -16,6 +16,7 @@ use crate::db::entities::{
     Ejecuciones, Repositorios, Restauraciones, SesionesRevocadas, Tareas, Targets, Tokens,
 };
 use crate::engine::Motor;
+use crate::rustic::endpoint::{Resolutor, ResolutorDelSistema};
 use crate::secret::SecretString;
 
 /// Caducidad de un `state` emitido en el login: 5 minutos.
@@ -344,6 +345,11 @@ pub struct AppState {
     /// Se clona como el resto del estado, y clonarlo no cuesta nada: el motor es un
     /// `Arc` por dentro, así que un clon no copia ni la cola ni un solo evento.
     pub motor: Motor,
+    /// El resolvedor de nombres del borde.
+    ///
+    /// Va en el estado para que el alta y la edición compartan el mismo y para que las pruebas
+    /// inyecten uno que no consulta la red. En producción es [`ResolutorDelSistema`].
+    pub(crate) resolutor: Arc<dyn Resolutor>,
 }
 
 impl AppState {
@@ -364,6 +370,20 @@ impl AppState {
     /// arranque fallido, no un modo degradado. Con las dos piezas fuera, esta función
     /// sigue siendo síncrona y no puede quedarse a medias.
     pub fn new(config: Config, db: EstadoDeBase, motor: Motor) -> Result<Self, ConfigError> {
+        Self::con_resolutor(config, db, motor, Arc::new(ResolutorDelSistema))
+    }
+
+    /// Construye el estado con un resolvedor de nombres **inyectado**.
+    ///
+    /// Es el gemelo de [`AppState::new`] en el punto de inyección del resolvedor: en producción
+    /// entra [`ResolutorDelSistema`], y las pruebas inyectan uno que no consulta la red. El cuerpo
+    /// común vive aquí para que los dos constructores no puedan discrepar.
+    pub(crate) fn con_resolutor(
+        config: Config,
+        db: EstadoDeBase,
+        motor: Motor,
+        resolutor: Arc<dyn Resolutor>,
+    ) -> Result<Self, ConfigError> {
         let auth = match &config.auth {
             AuthMode::Oidc(settings) => match &config.secret {
                 Some(secret) => Some(AuthState::new(settings.clone(), secret.clone())),
@@ -382,6 +402,7 @@ impl AppState {
             limite: Arc::new(Mutex::new(LimitadorDeLogin::new())),
             db,
             motor,
+            resolutor,
         })
     }
 }

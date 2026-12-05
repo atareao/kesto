@@ -4,14 +4,18 @@
 //! abrir un socket de **escucha**. Cuidado: eso describe al arnés, no a todo el
 //! camino —el login (`/api/v1/auth/login`) sí abre un socket **saliente** a
 //! loopback, el del proveedor falso de [`proveedor_falso`], que es un servidor
-//! HTTP de verdad en `127.0.0.1`—. **Ninguna prueba sale a internet.**
+//! HTTP de verdad en `127.0.0.1`—. **Ninguna prueba sale a internet**: el anfitrión
+//! de los `endpoint` de prueba es fingido y el estado de prueba inyecta un
+//! resolvedor que no resuelve nada ([`ResolvedorDePrueba::sin_resolucion`]).
 
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -658,8 +662,10 @@ pub(crate) fn destino_local_de_prueba(nombre: &str) -> String {
 
     // El `endpoint` va disfrazado de URL porque el borde lo exige: desde el endurecimiento de
     // la superficie, una fila no admite un `endpoint` que no sea una URL. El anfitrión es de
-    // mentira y **nadie lo resuelve**: el motor de las pruebas es el abridor local, que saca del
-    // camino la ruta de verdad —es lo que hace [`ruta_del_endpoint`]—.
+    // mentira y **nadie lo resuelve contra el DNS del sistema**: el motor de las pruebas es el
+    // abridor local, que saca del camino la ruta de verdad —es lo que hace [`ruta_del_endpoint`]—,
+    // y el estado de prueba inyecta un resolvedor que no resuelve
+    // ([`ResolvedorDePrueba::sin_resolucion`]).
     format!("https://destino.local{}", ruta.to_string_lossy())
 }
 
@@ -1216,9 +1222,7 @@ fn motor_de_pruebas(db: &EstadoDeBase, comprobador: ComprobadorDeSalud) -> Motor
 /// distinguible— también: una prueba que construyera el estado con otro motor dejaría de
 /// estar midiendo lo que mide la suite.
 pub(crate) fn estado_de_prueba(config: Config, db: EstadoDeBase) -> AppState {
-    let motor = motor_de_pruebas(&db, comprobador_local);
-
-    AppState::new(config, db, motor).expect("el estado de prueba se construye")
+    estado_de_prueba_con_resolutor(config, db, Arc::new(ResolvedorDePrueba::sin_resolucion()))
 }
 
 /// El estado de prueba con un comprobador de salud **inyectado**.
@@ -1235,7 +1239,74 @@ pub(crate) fn estado_de_prueba_con_comprobador(
 ) -> AppState {
     let motor = motor_de_pruebas(&db, comprobador);
 
-    AppState::new(config, db, motor).expect("el estado de prueba se construye")
+    AppState::con_resolutor(
+        config,
+        db,
+        motor,
+        Arc::new(ResolvedorDePrueba::sin_resolucion()),
+    )
+    .expect("el estado de prueba se construye")
+}
+
+/// Resolvedor de las pruebas: devuelve lo que se le diga y, si no hay respuesta, no resuelve.
+///
+/// La suite normal no habla con la red: el estado de prueba lo inyecta para que un `endpoint`
+/// con nombre no llegue nunca al resolvedor del sistema. Un nombre que no esté en el mapa
+/// devuelve `None`, que es el mismo camino que un fallo de resolución: no hay dirección que
+/// juzgar y no se rechaza.
+pub(crate) struct ResolvedorDePrueba {
+    respuestas: HashMap<String, Vec<IpAddr>>,
+}
+
+impl ResolvedorDePrueba {
+    /// Un resolvedor que no resuelve **ningún** nombre.
+    pub(crate) fn sin_resolucion() -> Self {
+        Self {
+            respuestas: HashMap::new(),
+        }
+    }
+
+    /// Un resolvedor que resuelve cada nombre del par a la dirección indicada.
+    pub(crate) fn que_resuelve(pares: &[(&str, IpAddr)]) -> Self {
+        Self {
+            respuestas: pares
+                .iter()
+                .map(|(nombre, direccion)| (normalizar_anfitrion(nombre), vec![*direccion]))
+                .collect(),
+        }
+    }
+}
+
+impl crate::rustic::endpoint::Resolutor for ResolvedorDePrueba {
+    fn resolver(
+        &self,
+        nombre: &str,
+        _puerto: u16,
+    ) -> Pin<Box<dyn Future<Output = Option<Vec<IpAddr>>> + Send + '_>> {
+        let direcciones = self.respuestas.get(&normalizar_anfitrion(nombre)).cloned();
+
+        Box::pin(async move { direcciones })
+    }
+}
+
+/// El nombre como lo compara el resolvedor de prueba: sin el punto de la raíz y en minúsculas.
+fn normalizar_anfitrion(nombre: &str) -> String {
+    nombre.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Estado de prueba con un resolvedor de nombres **inyectado**.
+///
+/// Es el gemelo de [`estado_de_prueba`] en el punto de inyección del resolvedor: una prueba que
+/// necesite fijar a qué resuelve un nombre inyecta aquí [`ResolvedorDePrueba::que_resuelve`] en
+/// vez de consultar el DNS del sistema.
+pub(crate) fn estado_de_prueba_con_resolutor(
+    config: Config,
+    db: EstadoDeBase,
+    resolutor: Arc<dyn crate::rustic::endpoint::Resolutor>,
+) -> AppState {
+    let motor = motor_de_pruebas(&db, comprobador_local);
+
+    AppState::con_resolutor(config, db, motor, resolutor).expect("el estado de prueba se construye")
 }
 
 /// Migrador que falla: su única migración no es SQL.
