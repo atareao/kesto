@@ -1,4 +1,15 @@
 # Changelog
+## [0.23.5] - 2026-12-05
+
+### Documentation
+
+- Registrar alerta Dependabot #4 (rsa 0.9.10) como riesgo aceptado en seguimiento (#260)
+- *(plans)* Archivar PLAN-067 (SEC-19/20/21, TDD campaign #168)
+## [0.23.4] - 2026-12-05
+
+### Miscellaneous Tasks
+
+- Release v0.23.4
 ## [0.23.3] - 2026-12-05
 
 ### Miscellaneous Tasks
