@@ -743,7 +743,7 @@ mod tests {
                 .expect("el sobre almacenado debe poder leerse");
 
         assert!(
-            guardado.starts_with("v1:"),
+            guardado.starts_with("v2:"),
             "el secreto no quedó cifrado en la columna: {guardado}"
         );
         assert_eq!(

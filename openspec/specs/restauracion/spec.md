@@ -215,7 +215,11 @@ El bloque `COPY … FROM stdin` SHALL reconocerse **como lo reconoce `psql`**, n
 
 El nombre de base que sale de un `\connect` SHALL entregarse como **valor** de la opción `-d`, nunca como un argumento suelto: un nombre que empiece por `-` NO SHALL interpretarse como una opción de `psql` (verificado: `psql -d -c …` busca una base llamada `-c`, y `-d --help` una llamada `--help`). Y un nombre con forma de **cadena de conexión** —con un `=` o con el esquema `postgres://` o `postgresql://`, que es lo que hace que libpq lea el valor como *conninfo* y de ahí saque `host`, `port`, `user`…— SHALL **rechazarse**: la restauración SHALL fallar sin ejecutar esa sección ni las siguientes, y el motivo NO SHALL publicar el valor. La comprobación del esquema SHALL ser **sin distinguir mayúsculas** —libpq reconoce el prefijo literal y es sensible a mayúsculas, así que el motor SHALL ser un **superconjunto** de lo que libpq expande y SHALL rechazar también `POSTGRES://…`, que libpq trataría como nombre plano—: rechazar de más es **fail-closed** y deliberado. La base de la **primera** sección —`db_name` o `postgres`— NO SHALL validarse: la elige el operador en la configuración del target, no viene del volcado.
 
-El volcado NO SHALL materializarse: las secciones SHALL entregarse al `stdin` de cada `psql` conforme se leen, con la memoria acotada a la línea en curso. La restauración SHALL darse por buena solo si **todas** las secciones acaban con **código de salida cero**, y **cualquier error de SQL dentro de una sección SHALL hacer fallar la restauración entera**: cada orden de sección PostgreSQL SHALL ejecutarse con `-v ON_ERROR_STOP=1` para que `psql` no salga con `0` ante un error de SQL. La sección de globals de un volcado global —la que precede al primer `\connect` de primer nivel— SHALL ejecutarse **sin** `ON_ERROR_STOP`, porque sus `CREATE ROLE`/`CREATE DATABASE` chocan con el destino aunque sea limpio; las secciones de base que siguen SHALL ejecutarse con `ON_ERROR_STOP=1`.
+El volcado NO SHALL materializarse: las secciones SHALL entregarse al `stdin` de cada `psql` conforme se leen. La restauración SHALL darse por buena solo si **todas** las secciones acaban con **código de salida cero**, y **cualquier error de SQL dentro de una sección SHALL hacer fallar la restauración entera**: `psql` sin `ON_ERROR_STOP` sale con `0` ante un error de SQL.
+
+El motor SHALL retener en memoria, sin materializar el volcado ni escribir ficheros temporales, un tramo de la **primera** sección acotado por un tope de **1 MiB** y SHALL decidir con él si esa sección es la de globals de un volcado global. El tramo SHALL cortarse **entre líneas**, así que su tamaño SHALL quedar acotado al tope más la línea en curso —una línea mayor que el tope entra entera— y NO SHALL prometer un tamaño exacto de 1 MiB. La primera sección SHALL ejecutarse con `-v ON_ERROR_STOP=1` **salvo** que el tramo retenido contenga una frontera `\connect` de primer nivel: entonces es la sección de globals y SHALL ejecutarse **sin** `ON_ERROR_STOP`. Si el tramo retenido alcanza el tope sin frontera, o el volcado termina antes, la sección SHALL tratarse como sección de base y SHALL ejecutarse con `-v ON_ERROR_STOP=1`. Las secciones que abre un `\connect` SHALL ejecutarse siempre con `-v ON_ERROR_STOP=1`. La retención SHALL limitarse a la ventana de decisión: el tramo se entrega al `stdin` de `psql` en orden y sin duplicar ni perder bytes, y la memoria SHALL quedar acotada al tope más la línea en curso y el búfer del puente.
+
+El porqué de la excepción: la sección de globals **no tolera** `ON_ERROR_STOP` al restaurar como `postgres`, ni con destino limpio. Verificado a mano contra `postgres:16-alpine`: un volcado global sin `--clean` falla en `CREATE ROLE postgres` («already exists») y con `--clean --if-exists` falla en `DROP ROLE IF EXISTS postgres` («current user cannot be dropped»); el e2e de restauración global lo reproduce. La distinción SHALL salir de la **estructura** del volcado —un `pg_dumpall` emite un `\connect` de primer nivel al terminar globals; un `pg_dump` de una sola base no emite ninguno—, no de la posición de la sección ni de la cabecera que escribe el productor: la posición no distingue globals de la única sección de un dump de una sola base, y la cabecera es un comentario que un volcado editado o de otra versión invalida sin que nada lo delate. Superar el tope es fail-closed: la sección se trata como de base y la restauración falla en voz alta, nunca se da por buena.
 
 El porqué: `pg_dumpall` separa las bases con `\connect`, y el único modo de `psql` que rechaza metacomandos —`\restrict`— **bloquea `\connect`**: anteponerlo a un volcado global desvía los datos a la base equivocada. Trocear por base permite ignorar los metacomandos de cada sección sin perder el `\connect`. Ignorarlos es la guarda principal —sin metacomandos que entregar, no hay nada que ejecutar—; `\restrict` es la segunda capa, y el `\unrestrict` que un volcado hostil pudiera traer cae con los demás metacomandos, así que no puede deshacerla. Queda fuera, y se documenta en la frontera de confianza, `COPY … FROM PROGRAM`: es SQL, no un metacomando, y solo lo admite un superusuario. El `ON_ERROR_STOP` es la garantía de que un error de SQL no pase inadvertido: sin él, `psql` sale con `0` ante un error de SQL (verificado) y una sección cuyas sentencias fallaron se daría por buena, dejando la restauración a medias sin que el código de salida lo delate.
 
@@ -254,10 +258,32 @@ El porqué: `pg_dumpall` separa las bases con `\connect`, y el único modo de `p
 
 #### Scenario: La sección de globals de un volcado global se ejecuta sin ON_ERROR_STOP
 
-- **GIVEN** un volcado global de PostgreSQL (`pg_dumpall`) con una sección de globals que contiene `CREATE ROLE`/`CREATE DATABASE`
-- **WHEN** se restaura sobre un destino limpio
-- **THEN** la sección de globals SHALL ejecutarse **sin** `-v ON_ERROR_STOP=1`, de modo que los `CREATE ROLE`/`CREATE DATABASE` que choquen con el destino (p. ej. `postgres`) NO SHALL hacer fallar la restauración
+- **GIVEN** un volcado global de PostgreSQL (`pg_dumpall`) cuya primera sección contiene `CREATE ROLE`/`CREATE DATABASE` y termina en una frontera `\connect` de primer nivel dentro del tramo retenido
+- **WHEN** se restaura sobre un destino limpio como `postgres`
+- **THEN** la sección de globals SHALL ejecutarse **sin** `-v ON_ERROR_STOP=1`
+- **AND** los `CREATE ROLE`/`CREATE DATABASE` que choquen con el destino (p. ej. `postgres`) NO SHALL hacer fallar la restauración
 - **AND** las secciones de base que siguen SHALL ejecutarse con `-v ON_ERROR_STOP=1`
+
+#### Scenario: El volcado de una sola base se ejecuta con ON_ERROR_STOP
+
+- **GIVEN** un volcado de PostgreSQL de una sola base (`pg_dump` de una base, sin ningún `\connect`) que termina antes del tope de 1 MiB
+- **WHEN** se restaura
+- **THEN** su única sección SHALL ejecutarse con `-v ON_ERROR_STOP=1`
+- **AND** un error de SQL dentro de ella SHALL hacer fallar la restauración entera, en vez de darse por buena con `psql` saliendo con `0`
+
+#### Scenario: Las secciones que abre un `\connect` se ejecutan con ON_ERROR_STOP
+
+- **GIVEN** un volcado con una primera sección seguida de dos bases separadas por sendos `\connect` de primer nivel
+- **WHEN** se restaura
+- **THEN** las secciones de base que abre cada `\connect` SHALL ejecutarse con `-v ON_ERROR_STOP=1`
+- **AND** un error de SQL en cualquiera de ellas SHALL hacer fallar la restauración entera
+
+#### Scenario: Una primera sección mayor que el tope falla en voz alta
+
+- **GIVEN** un volcado cuya primera sección supera 1 MiB sin contener una frontera `\connect` de primer nivel
+- **WHEN** se restaura
+- **THEN** la sección SHALL tratarse como sección de base y SHALL ejecutarse con `-v ON_ERROR_STOP=1`
+- **AND** si sus sentencias chocan con el destino, la restauración SHALL acabar en `failed`, nunca en `success`
 
 #### Scenario: La memoria no crece con el tamaño del volcado
 
@@ -381,11 +407,33 @@ El porqué: `\restrict` es la **segunda** capa del endurecimiento, la que convie
 
 #### Scenario: La sección de globals de un volcado global se ejecuta sin ON_ERROR_STOP
 
-- **GIVEN** un volcado global de PostgreSQL (`pg_dumpall`) con una sección de globals que contiene `CREATE ROLE`/`CREATE DATABASE`
-- **WHEN** se restaura sobre un destino limpio
-- **THEN** la sección de globals SHALL ejecutarse **sin** `-v ON_ERROR_STOP=1`, de modo que los `CREATE ROLE`/`CREATE DATABASE` que chocan con el destino (p. ej. `postgres`) NO SHALL hacer fallar la restauración
+- **GIVEN** un volcado global de PostgreSQL (`pg_dumpall`) cuya primera sección contiene `CREATE ROLE`/`CREATE DATABASE` y termina en una frontera `\connect` de primer nivel dentro del tramo retenido
+- **WHEN** se restaura sobre un destino limpio como `postgres`
+- **THEN** la sección de globals SHALL ejecutarse **sin** `-v ON_ERROR_STOP=1`
+- **AND** los `CREATE ROLE`/`CREATE DATABASE` que chocan con el destino (p. ej. `postgres`) NO SHALL hacer fallar la restauración
 - **AND** las secciones de base que siguen SHALL ejecutarse con `-v ON_ERROR_STOP=1`
 - **AND** la restauración SHALL seguir en `success` si las bases se restauran correctamente
+
+#### Scenario: El volcado de una sola base se ejecuta con ON_ERROR_STOP
+
+- **GIVEN** un volcado de PostgreSQL de una sola base (`pg_dump` de una base, sin ningún `\connect`) que termina antes del tope de 1 MiB
+- **WHEN** se restaura
+- **THEN** su única sección SHALL ejecutarse con `-v ON_ERROR_STOP=1`
+- **AND** un error de SQL dentro de ella SHALL hacer fallar la restauración entera, en vez de darse por buena con `psql` saliendo con `0`
+
+#### Scenario: Las secciones que abre un `\connect` se ejecutan con ON_ERROR_STOP
+
+- **GIVEN** un volcado con una primera sección seguida de dos bases separadas por sendos `\connect` de primer nivel
+- **WHEN** se restaura
+- **THEN** las secciones de base que abre cada `\connect` SHALL ejecutarse con `-v ON_ERROR_STOP=1`
+- **AND** un error de SQL en cualquiera de ellas SHALL hacer fallar la restauración entera
+
+#### Scenario: Una primera sección mayor que el tope falla en voz alta
+
+- **GIVEN** un volcado cuya primera sección supera 1 MiB sin contener una frontera `\connect` de primer nivel
+- **WHEN** se restaura
+- **THEN** la sección SHALL tratarse como sección de base y SHALL ejecutarse con `-v ON_ERROR_STOP=1`
+- **AND** si sus sentencias chocan con el destino, la restauración SHALL acabar en `failed`, nunca en `success`
 
 #### Scenario: El nombre de base del `\connect` no se convierte en una cadena de conexión
 

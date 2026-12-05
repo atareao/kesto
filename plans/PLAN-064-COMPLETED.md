@@ -35,8 +35,8 @@ Bloqueante de: release v0.22.0 (PR #243, development→main, E2E (docker) en roj
 - [x] T5. Docs — actualizar los párrafos desfasados de `docs/ARQUITECTURA.md` y `AGENTS.md` (#175 detectado; argv corregido).
 - [ ] T6. PR `feature/244-psql-on-error-stop-argv` → development con CI completo en verde (incluido «E2E (docker)»); merge.
 - [x] T7. Auditoría @rust-reviewer del diff. *(Aprobado salvo un hallazgo documental ALTO: la cláusula de `docs/ARQUITECTURA.md` daba por cubierto el volcado de una sola base, cuya única sección corre sin `ON_ERROR_STOP` — hueco spec↔código heredado de #175. Corregido el párrafo y abierto el issue de seguimiento **#246**; sin cambios de código.)*
-- [ ] T8. Release: verificar que #243 re-corre CI en verde, merge, tag v0.22.0, release.yml publica imagen, despliegue en co1 y verificación de /ajustes.
-- [ ] T9. Cierre: `openspec archive 2026-12-01-fix-argv-on-error-stop`, renombrar plan a `PLAN-064-COMPLETED.md` (`git mv`), `docs/FEATURE-064-fix-argv-on-error-stop.md`, actualizar `HANDOFF.md`.
+- [x] T8. Release: verificar que #243 re-corre CI en verde, merge, tag v0.22.0, release.yml publica imagen, despliegue en co1 y verificación de /ajustes. *(Release publicada; imagen verificada por digest de manifiesto (0.22.0/0.22/latest → sha256:f36bc6c2…); /api/v1/health 200; confirmación visual de /ajustes delegada al operador (login OIDC).)*
+- [x] T9. Cierre: `openspec archive 2026-12-01-fix-argv-on-error-stop`, renombrar plan a `PLAN-064-COMPLETED.md` (`git mv`), `docs/FEATURE-064-fix-argv-on-error-stop.md`, actualizar `HANDOFF.md`. *(El `HANDOFF.md` es relevo local y no se versiona.)*
 
 ## Riesgos
 

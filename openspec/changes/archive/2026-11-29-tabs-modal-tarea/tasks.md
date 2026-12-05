@@ -17,4 +17,4 @@
 
 - [x] 3.1 REFACTOR: ejecutar `npx vitest run`, `npx tsc --noEmit`, `npx tsc -p tsconfig.test.json --noEmit` y `pnpm run lint`, corregir avisos y verificar todo en verde
 - [x] 3.2 Auditoría `@react-reviewer` del cambio y corrección de sus hallazgos con tests primero
-- [ ] 3.3 Escribir `docs/FEATURE-061-pestanas-modal-tarea.md`, abrir PR a `development` con commits gitmoji, archivar el change OpenSpec y renombrar `plans/PLAN-061.md` a `plans/PLAN-061-COMPLETED.md`
+- [x] 3.3 Escribir `docs/FEATURE-061-pestanas-modal-tarea.md`, abrir PR a `development` con commits gitmoji, archivar el change OpenSpec y renombrar `plans/PLAN-061.md` a `plans/PLAN-061-COMPLETED.md`

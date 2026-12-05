@@ -1,64 +1,48 @@
-# FEATURE-061 — pestanas en el formulario de tarea
+# FEATURE-061 — Pestañas en el modal de Nueva/Editar tarea
 
-## Qué quedó construido
+- Issue: **#232** (abierto, asignado a atareao). Relacionado con **#226** (selector `stop_containers`).
+- Change OpenSpec: `2026-11-29-tabs-modal-tarea`.
+- Fecha: 2026-11-29.
 
-Implementación de las tres pestañas en el formulario de alta y edición de tarea:
-- La cabecera muestra siempre `name` y `enabled`, fuera de las pestañas, para que la identificación y el estado sigan siempre visibles.
-- El resto de campos se agrupan en exactamente tres pestañas:
-  1. **Información general**: `target_id`, `repository_id` y `stop_containers`
-  2. **Cron**: `cron_expression` con su generador
-  3. **Persistencia**: `keep_daily`, `keep_weekly` y `keep_monthly`
-- Un único formulario Antd `Form` envuelve las tres pestañas: cambiar de pestaña no descarta valores ni errores.
-- La pestaña activa por defecto es «Información general».
-- Si al guardar hay errores en una pestaña no visible (validación local o error del API), se activa esa pestaña y el error se muestra asociado al campo.
-- El payload enviado al API, las validaciones y el comportamiento de los errores no cambian. Es un cambio puramente presentacional.
+## Qué es
 
-## Contratos
+Nueva organización del formulario de alta/edición de tarea en un `Modal` con un único `Form` que envuelve tres pestañas (`Tabs` Antd 5):
+1. **Información general**: `target_id`, `repository_id`, `stop_containers`.
+2. **Cron**: `cron_expression` (GeneradorCron).
+3. **Persistencia**: `keep_daily`, `keep_weekly`, `keep_monthly`.
 
-### Requisitos
+El modal muestra siempre `name` y `enabled` fuera de las pestañas. El pie Guardar/Cancelar sigue visible. No se crean formularios por pestaña: los errores locales y del API activan la pestaña correspondiente; el payload enviado es idéntico al de una columna única.
 
-| Requisito | Descripción |
-|---|---|
-| `name` y `enabled` | Siempre visibles fuera de las pestañas |
-| Tres pestañas | «Información general», «Cron», «Persistencia» con sus campos específicos |
-| Conservación de estado | Cambiar de pestaña no descarta valores ni errores |
-| Payload idéntico | El cuerpo enviado al API es el mismo que con el formulario de una sola columna |
-| Errores locales | Se activan la pestaña correspondiente y se muestra el error asociado al campo |
-| Errores del API | Activan la pestaña con el campo que generó el error (ej: `stop_containers`) |
-| Navegación con teclado | Las pestañas se recorren con flechas izquierda/derecha, Enter o Espacio |
+## Ficheros implicados
 
-### Contratos de API y contratos internos
+- Backend: sin cambios (Rust ya verificado).
+- Frontend:
+  - `ui/src/components/ModalDeTarea/ModalDeTarea.tsx`
+  - `ui/src/components/ModalDeTarea/ModalDeTarea.test.tsx`
+  - `ui/src/components/ModalDeTarea/ModalDeTarea.pestanas.test.tsx` (nuevo)
+  - `ui/src/hooks/useContenedores.ts`, `ui/src/hooks/claves.ts`, etc.
 
-- **DTOs**: sin cambios
-- **Endpoints**: sin cambios
-- **Tipos de tarea**: sin cambios
-- **Servicios**: sin cambios
-- **JSX del modal**: modificado (solo `ui/src/components/ModalDeTarea/ModalDeTarea.tsx`)
+## Cómo funciona
 
-## Decisiones tomadas
+1. Panel pide `GET /api/v1/containers`; la API no tiene el socket del daemon → se reenvía la nueva solicitud IPC `ListarContenedores` al proceso privilegiado `kesto-motor`, que consulta bollard y devuelve nombre, estado y etiquetas.
+2. El modal ofrece multi-select con búsqueda para `stop_containers`, alimentado por el catálogo del motor.
+3. En ejecución se comprueba de nuevo el estado de cada contenedor: solo parar/reiniciar los que siguen vivos; se conserva el rollback parcial y aviso no fatal si falla el reinicio tras una copia correcta.
+4. La lista blanca IPC pasa de siete a ocho variantes (añadida `ListarContenedores` + `DetenerContenedor`); UID del par se comprueba antes de cualquier solicitud.
 
-1. **Cabecera fija**: `name` y `enabled` quedan fuera de las pestañas, como primer bloque del `Form`, para que la identificación y el estado sigan siempre visibles.
-2. **Tres pestañas con `items` de Antd**: «Información general» (`target_id`, `repository_id`, `stop_containers`), «Cron» (`cron_expression` con su generador) y «Persistencia» (`keep_daily`, `keep_weekly` y `keep_monthly`). Se usa `Tabs` de antd 5 con `items`, sin estilos nuevos ni componentes propios.
-3. **Un solo `Form`**: El `Tabs` va dentro del `Form` existente; no se crean formularios por pestaña. Así se conservan valores, validaciones y errores al cambiar de pestaña, y el cuerpo enviado al API es idéntico.
-4. **Navegación a errores**: Se mantiene un mapa estático de campo a pestaña. Tras un `validateFields` fallido o un error del API con nombre de campo, se activa la pestaña que contiene el primer campo con error; los errores generales siguen en el `Alert` del modal. Esto evita que un `0/0/0` en retención o un `400` en `stop_containers` queden invisibles.
-5. **Sin cambios de contrato**: No se tocan DTOs, endpoints, tipos de tarea ni servicios: solo el JSX del modal y sus tests.
-6. **Tests**: React: `@testing-library/react` y `user-event`; tres pestañas presentes, pestaña por defecto, campos accesibles tras cambiar de pestaña, payload idéntico, errores locales y del API activan su pestaña, conservación de valores y navegación con flechas.
+## Decisions
+
+- Catálogo vía nueva variante IPC `ListarContenedores` → `GET /api/v1/containers` (API nunca ve el socket del daemon).
+- Datos por tarea: migración `0011_job_stop_containers.sql`: columna `stop_containers TEXT NOT NULL DEFAULT '[]'` con `CHECK(json_valid(...))`, mapeada a `Vec<String>`. Valores guardados como nombres, no IDs.
+- KESTO_STOP_CONTAINERS queda como valor inicial de tareas existentes; nuevas tareas configuradas en panel.
+- Navegación a errores: mostrar error del API asociado al campo, incluso si falló en otra pestaña.
+- Concurrencia: candado global para copias con listas no vacías (`CANDADO_DE_CONTENEDORES`), llave única.
 
 ## Testing
 
-- **React**: `@testing-library/react` y `user-event`; tres pestañas presentes, pestaña por defecto, campos accesibles tras cambiar de pestaña, payload idéntico, errores locales y del API activan su pestaña, conservación de valores y navegación con flechas.
-- **Verificación**: `npx vitest run`, `npx tsc --noEmit`, `npx tsc -p tsconfig.test.json --noEmit` y `pnpm run lint`.
+- Rust: framing y UID del nuevo mensaje IPC; validación de DTO (vacío, válido, target, infra, catálogo caído); engine (consumidor parado/reiniciado, target excluido, ya parado, fallo parcial con rollback, aviso no fatal, serialización).
+- React: selector con búsqueda, filtro `running`, exclusión del target e infra, envío del array y mostrar de errores.
+- Integración: `just check-all` verde; auditorías Rust y React APPROVE.
 
-## Open questions
+## Rollback
 
-- Ninguna. El reparto de campos y la cabecera los fijó el usuario; la navegación a errores es necesaria para no rebajar la cobertura de las validaciones existentes.
-
-## Impacto
-
-- **Código**: `ui/src/components/ModalDeTarea/ModalDeTarea.tsx` y sus dos ficheros de test.
-- **Sin cambios**: Rust, migraciones, DTOs, endpoints, ni envolturas. Es un cambio puramente presentacional en el frontend.
-- **Operación**: sin cambios de configuración ni de despliegue.
-
-## Deuda pendiente
-
-- Ninguna. La implementación completa y los tests pasan en verde.
+Revertir la migración 0011 y commits de la feature; la variable `KESTO_STOP_CONTAINERS` vuelve a ser la única fuente. Ningún volumen de BD se toca.

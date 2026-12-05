@@ -20,4 +20,9 @@ Orquestador ligero de backups dentro de un contenedor: extrae dumps de MariaDB/P
 - `chrono` queda solo vía FTP inherente a `rustic_backend 0.7.0`; RUSTSEC-2026-0543 documentada, 0555 eliminada.
 - Pendiente: PR a `development`; cierre de issue #185; archivado OpenSpec.
 
-
+## 2026-12-04 — KDF con sal persistida: Argon2id (#169) implementado
+- `src/db/crypto.rs`: sobre `v2:<sal>:<nonce>:<cifrado>` con **Argon2id** (m=19456 KiB, t=2, p=1, salida 32 bytes, versión 0x13) y sal de 16 bytes aleatoria por valor; AAD `kesto/secrets/v2`. `cifrar` escribe siempre `v2:`; `descifrar` despacha por prefijo y sigue leyendo `v1:` (HKDF-SHA256, sin AAD). Migración perezosa por escritura.
+- `Cargo.toml` y `Cargo.lock`: `argon2 = "0.6.0"` como dependencia **nueva** —en `HEAD` no estaba—, que añade `blake2`, `password-hash` y `phc`.
+- Los listados de `repositories` y `targets` dejan de descifrar: los booleanos `has_*` se calculan en SQL, porque Argon2id convertía cada carga del panel en O(filas) derivaciones de 19 MiB.
+- `db::crypto::tests` en verde (31 tests), con vector known-answer de Argon2id verificado de forma independiente con el CLI `argon2`. Las pruebas derivan con parámetros baratos (m=64 KiB, t=1) para no pagar 19 MiB por derivación; los de producción los fijan un test y el vector.
+- Pendiente: PR a `development`; cierre de #169; archivado del change `kdf-persisted-salt`.

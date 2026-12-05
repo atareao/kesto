@@ -134,6 +134,8 @@ sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio
 aes-gcm = "0.10.3"
 hkdf = "0.12.4"
 sha2 = "0.10.9"
+# Argon2id con sal persistida para los sobres `v2:` (change `kdf-persisted-salt`).
+argon2 = "0.6.0"
 uuid = { version = "1.29.0", features = ["v4"] }
 time = { version = "0.3.55", features = ["formatting", "parsing", "macros", "serde"] }
 # Promoted from `[dev-dependencies]` by db-schema: the tests used it for the JWK

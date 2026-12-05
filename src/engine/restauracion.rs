@@ -36,11 +36,12 @@
 //! decide el nombre de la variable y que una contraseña vacía no entra. `sqlite` no usa
 //! credenciales —un fichero SQLite no tiene usuario ni contraseña— y su entorno va vacío.
 
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use thiserror::Error;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 
 use crate::db::entities::{ObjetivoDeRestauracion, TipoDeTarget};
 use crate::docker::{Canal, Cliente, Orden, Trozo};
@@ -973,11 +974,32 @@ pub(crate) fn parece_cadena_de_conexion(nombre: &str) -> bool {
 /// valor que empieza por `-`, porque va como argumento suelto—: aquí la base sale de un
 /// `\connect` del volcado, que es contenido no confiable, y lo que hay que rechazar es su forma.
 ///
+/// # `con_on_error_stop`: la tolerancia de la sección de globals (#246)
+///
+/// `ON_ERROR_STOP=1` hace que `psql` aborte la sección al primer error de SQL, que es lo que quieren
+/// las secciones de **base**: una restauración a medias no se da por buena. Pero la sección de
+/// **globals** de un `pg_dumpall` **no** lo tolera: restaurar un volcado global sobre un clúster que
+/// ya trae los objetos de sistema choca con `role "postgres" already exists`, y con
+/// `--clean --if-exists` choca al `DROP ROLE IF EXISTS postgres` («current user cannot be
+/// dropped») —verificado con `postgres:16-alpine`—. Por eso `con_on_error_stop` es un parámetro y no
+/// una constante: la sección de globals va **sin** los flags, y el resto **con** ellos.
+///
+/// # Dos argv separados, nunca uno pegado (#244)
+///
+/// Los dos argumentos se empujan por separado: `-v ON_ERROR_STOP=1` pegado en un solo argv hace que
+/// `psql` lea la asignación como una variable llamada `" ON_ERROR_STOP"` —con el espacio delante— y
+/// aborte. La forma correcta es `-v` y `ON_ERROR_STOP=1` en dos posiciones.
+///
 /// El `env` se copia de la plantilla: es donde viaja la credencial, y cada sección es un `exec`
 /// distinto que la necesita.
-fn orden_de_una_seccion(plantilla: &Orden, base: &str) -> Orden {
+fn orden_de_una_seccion(plantilla: &Orden, base: &str, con_on_error_stop: bool) -> Orden {
     let mut cmd = plantilla.cmd.clone();
     cmd.push(base.to_owned());
+
+    if con_on_error_stop {
+        cmd.push("-v".to_owned());
+        cmd.push("ON_ERROR_STOP=1".to_owned());
+    }
 
     Orden {
         cmd,
@@ -1099,27 +1121,53 @@ pub async fn ejecutar_las_ordenes(
 /// base va cada línea y qué líneas se descartan, y cada sección va al `stdin` de su propia orden
 /// `psql -d <base>`, con la guarda `\restrict <nonce>` delante.
 ///
-/// El volcado **no** se materializa: las secciones se leen y se entregan conforme se consumen, con
-/// la memoria acotada al búfer del puente y a la línea en curso. Y una sección que falla falla la
-/// restauración entera: el `?` corta el bucle y el fallo sube.
+/// # La sección de globals se tolera, y se distingue **por estructura** (#246)
 ///
-/// La garantía es **esa y no más**: se falla cuando una orden sale con un código distinto de cero.
-/// Cualquier error de SQL **dentro** de una sección hace fallar la restauración entera: `ON_ERROR_STOP=1`
-/// en las secciones de base (globals con tolerancia controlada), de modo que un `?` corta el bucle y el
-/// fallo sube.
+/// Un `pg_dumpall` emite una sección de **globals** —roles, tablespaces— antes de la primera base, y
+/// la cierra con un `\connect` de primer nivel; un `pg_dump` de **una sola base** no emite ningún
+/// `\connect`. Esa diferencia es la que decide **sin** mirar la cabecera del productor ni la
+/// posición: la primera sección se **retiene** hasta el `TOPE_DEL_PRIMER_TRAMO` y, según cómo
+/// termine, se clasifica:
 ///
-/// La base de una sección que sale de un `\connect` es contenido no confiable y **no** puede tener
+/// - termina en una frontera `\connect` dentro del tramo → es la sección de **globals** → va **sin**
+///   `ON_ERROR_STOP` (tolerante);
+/// - termina en el tope o en el fin del volcado sin frontera → es una sección de **base** —la única
+///   de un `pg_dump` de una sola base, o una de globals que superó el tope— → va **con** los flags;
+/// - toda sección que abre un `\connect` → va **con** los flags, siempre.
+///
+/// La tolerancia de la sección de globals no es una comodidad: restaurar un volcado global sobre un
+/// clúster que ya trae los objetos de sistema choca con `role "postgres" already exists`, y con
+/// `--clean --if-exists` falla en `DROP ROLE IF EXISTS postgres` («current user cannot be dropped»),
+/// así que con `ON_ERROR_STOP=1` el `pg_dumpall` **nunca** se restauraría —verificado a mano con
+/// `postgres:16-alpine`—. El resto de secciones sí lleva los flags: un error de SQL **dentro** de
+/// una sección de base hace fallar la restauración entera, y el `?` corta el bucle.
+///
+/// # La memoria está acotada al tope más la línea en curso y el búfer del puente
+///
+/// El volcado **no** se materializa: la primera sección retiene hasta `TOPE_DEL_PRIMER_TRAMO`
+/// bytes —suficiente para ver si hay un `\connect`—, y lo que quede de una sección de base más
+/// grande que el tope se sigue entregando en **continuación** por el mismo `stdin`, sin copiarlo a
+/// ningún sitio. El corte es **entre líneas**, así que la cota real no es el tope exacto: el tramo
+/// retenido puede excederlo en la línea en curso —una fila `COPY` con un TOAST grande es
+/// realista—, de modo que el pico es el tope **más esa línea** más el búfer del puente. Las
+/// secciones siguientes se leen y se entregan conforme se consumen, con la misma cota. Si una
+/// primera sección de globals superara el tope —imposible en la práctica: los globals de un clúster
+/// pelado rondan cientos de bytes—, se trataría como de base y fallaría en voz alta:
+/// **fail-closed**.
+///
+/// La base de cada sección que sale de un `\connect` es contenido no confiable y **no** puede tener
 /// forma de cadena de conexión —ver [`parece_cadena_de_conexion`]—: si la tiene, la restauración
-/// falla sin ejecutar esa sección ni las siguientes.
+/// falla sin ejecutar esa sección ni las siguientes. La primera sección no viene de un `\connect`:
+/// su base la eligió el operador y **no** se valida.
 ///
 /// # La precondición de `\restrict` es **obligatoria**
 ///
-/// Antes del bucle se comprueba, con el **mismo binario** que usará el reparto, que el cliente del
-/// contenedor honra `\restrict` —ver [`comprobar_que_el_cliente_soporta_restrict`]—. Con un `psql`
-/// anterior a la rama que lo trae (17.6, o el mínimo de la suya) la capa 1 no basta: el cliente
-/// ejecuta metacomandos precedidos de `\f`, `\v` o `\r` que el troceador, si fallara, dejaría
-/// escapar, y un volcado hostil ejecutaría como `root`. Por eso la restauración **falla** con un
-/// mensaje que nombra el contenedor y el mínimo, en vez de degradarse en silencio.
+/// Antes de leer una sola línea se comprueba, con el **mismo binario** que usará el reparto, que el
+/// cliente del contenedor honra `\restrict` —ver [`comprobar_que_el_cliente_soporta_restrict`]—. Con
+/// un `psql` anterior a la rama que lo trae (17.6, o el mínimo de la suya) la capa 1 no basta: el
+/// cliente ejecuta metacomandos precedidos de `\f`, `\v` o `\r` que el troceador, si fallara,
+/// dejaría escapar, y un volcado hostil ejecutaría como `root`. Por eso la restauración **falla**
+/// con un mensaje que nombra el contenedor y el mínimo, en vez de degradarse en silencio.
 async fn ejecutar_por_secciones(
     cliente: &Cliente,
     contenedor: &str,
@@ -1150,11 +1198,63 @@ async fn ejecutar_por_secciones(
     // con la base siguiente—.
     let mut fin_del_volcado = false;
 
-    // `true` cuando la base de la sección en curso la fijó un `\connect` del volcado. La **primera**
-    // sección va a la `base_inicial`, que la eligió el operador en la configuración del target y
-    // **no** viene del volcado: no se valida, y por eso el bucle arranca en `false`.
-    let mut base_del_volcado = false;
+    // La **primera** sección, fuera del bucle: un `pg_dump` de una sola base se acaba en la
+    // retención, y el bucle no llegaría a ejecutarla. Se retiene acotada para decidir **por
+    // estructura** si es la sección de globals de un `pg_dumpall` (termina en `\connect`) o una
+    // sección de base (termina en el tope o en el fin del volcado).
+    let tramo = retener_la_primera_seccion(
+        &mut lineas,
+        &mut troceador,
+        &mut fin_del_volcado,
+        TOPE_DEL_PRIMER_TRAMO,
+    )
+    .await
+    .map_err(|causa| ErrorDelMotor::Restauracion {
+        motivo: recortar(&format!(
+            "no se pudo leer el volcado de `{contenedor}` antes de restaurarlo: {causa}"
+        )),
+    })?;
 
+    // La orden de la primera sección: va a la base que eligió el operador —no viene de un
+    // `\connect`, así que no se valida su forma— y lleva los flags salvo que la estructura diga que
+    // es la sección de globals.
+    let orden = orden_de_una_seccion(&plantilla, &base_inicial, !tramo.es_globals);
+
+    // La entrada de la primera orden, en tres tramos: la guarda `\restrict`, el tramo retenido y, si
+    // la retención se cortó por el tope, el **resto** de la misma sección, que se sigue leyendo del
+    // volcado. Si el tramo terminó en frontera (globals) o en el fin del volcado, la continuación
+    // nace inerte y no entrega nada. Ver [`entrada_de_la_primera_seccion`].
+    let guarda = format!("\\restrict {nonce}\n").into_bytes();
+
+    let necesita_continuacion = !tramo.es_globals && !fin_del_volcado;
+    let continuacion = SeccionDelVolcado {
+        lineas: &mut lineas,
+        troceador: &mut troceador,
+        // La guarda ya viaja delante, en su propio tramo de la entrada, así que la continuación no
+        // la repite.
+        pendiente: Vec::new(),
+        consumido: 0,
+        en_curso: Vec::new(),
+        // Si no hace falta, nace acabada y entrega un fin de fichero sin tocar el volcado: así la
+        // primera orden **no** se traga la sección siguiente.
+        acabada: !necesita_continuacion,
+        entregados: 0,
+        tope: None,
+        fin_del_volcado: &mut fin_del_volcado,
+    };
+
+    // Una sección que falla falla la restauración entera: `?` corta y el fallo sube.
+    ejecutar_una(
+        cliente,
+        contenedor,
+        &orden,
+        entrada_de_la_primera_seccion(guarda, tramo.retenido, continuacion),
+        inactividad_maxima,
+    )
+    .await?;
+
+    // A partir de aquí cada sección la abre un `\connect` del volcado: su base es contenido no
+    // confiable y se valida, y **todas** llevan `ON_ERROR_STOP` (son secciones de base).
     while !fin_del_volcado {
         // La base de esta sección, antes de componer nada con ella.
         let base = troceador.base_en_curso();
@@ -1167,7 +1267,7 @@ async fn ejecutar_por_secciones(
         //
         // El motivo **no** lleva el valor: es contenido no confiable —saltos de línea, escapes ANSI—
         // y no tiene nada que hacer en `error_message`, que el panel muestra.
-        if base_del_volcado && parece_cadena_de_conexion(base) {
+        if parece_cadena_de_conexion(base) {
             return Err(ErrorDelMotor::Restauracion {
                 motivo: recortar(&format!(
                     "el volcado de `{contenedor}` trae un `\\connect` cuyo nombre de base tiene forma \
@@ -1176,18 +1276,9 @@ async fn ejecutar_por_secciones(
             });
         }
 
-        // La orden de esta sección: la plantilla con la base en curso añadida como valor de `-d`.
-        let mut orden = orden_de_una_seccion(&plantilla, base);
-
-        // ON_ERROR_STOP: las secciones de base (tras la primera, que va a `base_inicial`) deben
-        // fallar ante cualquier error de SQL, para no dar por buena una restauración a medias. La
-        // primera sección (de globals, antes del primer `\connect`) se ejecuta sin ON_ERROR_STOP.
-        if base_del_volcado {
-            // Dos argv separados: `-v ON_ERROR_STOP=1` pegado en un solo argumento hace que
-            // `psql` lea el resto como asignación con nombre `" ON_ERROR_STOP"` y aborte (#244).
-            orden.cmd.push("-v".to_string());
-            orden.cmd.push("ON_ERROR_STOP=1".to_string());
-        }
+        // La orden de esta sección: la plantilla con la base en curso añadida como valor de `-d`, y
+        // **siempre** con `ON_ERROR_STOP`: una sección abierta por un `\connect` es de base.
+        let orden = orden_de_una_seccion(&plantilla, base, true);
 
         // La sección, como [`AsyncRead`]: entrega la guarda `\restrict` delante, después el
         // contenido de la sección, y termina en la frontera siguiente —que **no** entrega— o en el
@@ -1199,19 +1290,115 @@ async fn ejecutar_por_secciones(
             consumido: 0,
             en_curso: Vec::new(),
             acabada: false,
+            entregados: 0,
+            tope: None,
             fin_del_volcado: &mut fin_del_volcado,
         };
 
         // Una sección que falla falla la restauración entera: `?` corta el bucle y el fallo sube.
         ejecutar_una(cliente, contenedor, &orden, seccion, inactividad_maxima).await?;
-
-        // A partir de aquí la base en curso ya la fijó un `\connect` del volcado —una sección solo
-        // termina en una frontera o en el fin del volcado, y el fin para el bucle—: lo que venga en
-        // la vuelta siguiente es contenido no confiable y se valida.
-        base_del_volcado = true;
     }
 
     Ok(0)
+}
+
+/// El tope de bytes que se **retienen** de la primera sección del volcado, para clasificarla.
+///
+/// La clasificación —globals o base— se decide por la **estructura** (si el tramo termina en un
+/// `\connect`), pero no se puede esperar a ver el volcado entero: un `pg_dump` de una sola base sin
+/// `\connect` lo consumiría todo en memoria. Los globals de un clúster pelado rondan **cientos de
+/// bytes**, así que un mebibyte es margen de sobra para ver la frontera de un `pg_dumpall` real. El
+/// corte se hace **entre líneas**, así que el tramo retenido puede superar el tope en la línea en
+/// curso: la cota real es el tope **más la línea en curso**. Y si se supera sin frontera, la sección
+/// se trata como de **base** —con `ON_ERROR_STOP`—: **fail-closed en voz alta**, porque una sección
+/// de globals de más de un MiB no existe en la práctica y, si existiera, fallar es preferible a
+/// darla por buena.
+const TOPE_DEL_PRIMER_TRAMO: usize = 1024 * 1024;
+
+/// El tramo retenido de la **primera** sección del volcado y si la estructura lo delata como globals.
+///
+/// Es lo que devuelve [`retener_la_primera_seccion`]: los bytes de contenido —sin la guarda
+/// `\restrict`, que se antepone aparte, y sin la línea de la frontera, que se descarta— y el veredicto
+/// estructural.
+#[derive(Debug)]
+struct PrimerTramo {
+    /// Lo entregado por el lector de la sección hasta que se cortó la retención: en una frontera, en
+    /// el fin del volcado o al agotar el tope. La frontera **no** va dentro.
+    retenido: Vec<u8>,
+    /// `true` si el tramo terminó en un `\connect` de primer nivel: es la sección de globals de un
+    /// `pg_dumpall`, que se restaura **sin** `ON_ERROR_STOP`. `false` si terminó al agotar el tope o
+    /// en el fin del volcado sin frontera: es una sección de **base**, que sí lo lleva.
+    es_globals: bool,
+}
+
+/// La entrada de la primera orden: la guarda, el tramo retenido y el resto de la sección.
+///
+/// Encadena **tres** lectores en este orden —la guarda `\restrict <nonce>` primero, el tramo que
+/// retuvo [`retener_la_primera_seccion`] después y el resto de la sección al final— sin copiar
+/// nada: el tramo no se funde con la guarda en un `Vec`, que duplicaría ese tramo y subiría el pico
+/// de memoria. Los bytes salen exactamente en ese orden, sin perder ni repetir ninguno: si el tramo
+/// terminó en frontera o en el fin del volcado, la `continuacion` nace inerte y no entrega nada.
+fn entrada_de_la_primera_seccion(
+    guarda: Vec<u8>,
+    retenido: Vec<u8>,
+    continuacion: SeccionDelVolcado<'_>,
+) -> impl AsyncRead + Unpin {
+    Cursor::new(guarda)
+        .chain(Cursor::new(retenido))
+        .chain(continuacion)
+}
+
+/// Retiene, acotado por `tope`, el primer tramo del volcado sin saber todavía qué es.
+///
+/// Drena una [`SeccionDelVolcado`] —sin guarda delante, con `tope: Some(tope)`— con
+/// [`read_to_end`](tokio::io::AsyncReadExt::read_to_end). El lector corta en la primera de tres
+/// cosas: una frontera, el fin del volcado o el tope. La distinción que importa la da la bandera
+/// `acabada` del lector —que solo se pone en frontera o fin— junto con `fin_del_volcado`:
+///
+/// - frontera → `acabada && !fin_del_volcado` → es **globals**;
+/// - fin del volcado → `acabada && fin_del_volcado` → es de **base** (sin frontera: `pg_dump` de una
+///   sola base, o volcado de globals vacío);
+/// - tope → `!acabada` (la sección **no** terminó: se cortó la retención) → es de **base**.
+///
+/// El `tope` es parámetro y no la constante para poder probar el corte sin un mebibyte de datos.
+///
+/// # Errors
+///
+/// Devuelve el error del puente si el volcado no llegó entero —un [`std::io::Error`] con
+/// [`std::io::ErrorKind::UnexpectedEof`]—, que quien llama traduce al motivo del motor.
+async fn retener_la_primera_seccion(
+    lineas: &mut BufReader<LectorDelVolcado>,
+    troceador: &mut Troceador,
+    fin_del_volcado: &mut bool,
+    tope: usize,
+) -> std::io::Result<PrimerTramo> {
+    let mut seccion = SeccionDelVolcado {
+        lineas,
+        troceador,
+        pendiente: Vec::new(),
+        consumido: 0,
+        en_curso: Vec::new(),
+        acabada: false,
+        entregados: 0,
+        tope: Some(tope),
+        fin_del_volcado,
+    };
+
+    let mut retenido = Vec::new();
+    seccion.read_to_end(&mut retenido).await?;
+
+    // La sección terminó de verdad —frontera o fin del volcado— solo si `acabada`. Se lee antes de
+    // soltar la sección, que tiene prestado `fin_del_volcado`.
+    let acabada = seccion.acabada;
+    drop(seccion);
+
+    // Globals si y solo si terminó en una frontera: `acabada` pero el volcado entero sigue vivo.
+    let es_globals = acabada && !*fin_del_volcado;
+
+    Ok(PrimerTramo {
+        retenido,
+        es_globals,
+    })
 }
 
 /// El tope de bytes de la salida de `psql --version` que se conserva.
@@ -1407,6 +1594,20 @@ struct SeccionDelVolcado<'a> {
     /// `true` cuando esta sección ya no tiene más que entregar: se alcanzó una frontera o el fin
     /// del volcado.
     acabada: bool,
+    /// Cuántos bytes se entregaron **a quien lee esta sección**, para el corte por
+    /// [`SeccionDelVolcado::tope`].
+    ///
+    /// Se cuenta lo que sale por `buf` —no lo que se leyó del volcado—, porque el tope acota la
+    /// memoria de la **retención** y ése es el contenido retenido.
+    entregados: usize,
+    /// El tope de bytes que se retienen de la sección, o [`None`] si no se retiene nada (secciones
+    /// normales).
+    ///
+    /// Solo lo lleva la primera sección, que se retiene acotada para clasificarla —ver
+    /// [`retener_la_primera_seccion`]—. Al alcanzarlo se devuelve un fin de fichero **entre líneas**
+    /// y **sin** marcar [`acabada`](Self::acabada): la sección no terminó, se cortó la retención, y
+    /// el resto se sigue entregando por una continuación que ocupa la misma posición del volcado.
+    tope: Option<usize>,
     /// `true` cuando lo que se alcanzó fue el **fin del volcado**: lo pone el lector y es lo que
     /// para el bucle de secciones. Una frontera **no** lo pone.
     fin_del_volcado: &'a mut bool,
@@ -1416,9 +1617,16 @@ impl AsyncRead for SeccionDelVolcado<'_> {
     /// Entrega la sección, esperando al volcado si hace falta.
     ///
     /// El orden de los desenlaces es el que hace correcto el adaptador: primero lo pendiente —la
-    /// guarda o la línea anterior—, después el fin de la sección, y solo entonces se pide una línea
-    /// nueva. Una línea de metacomando descartada **no** termina la lectura: se pide la siguiente.
-    /// Y una frontera termina la sección **sin entregar su línea**, que es de la sección siguiente.
+    /// guarda o la línea anterior—, después el corte por [`tope`](Self::tope) —solo en la
+    /// retención—, luego el fin de la sección, y solo entonces se pide una línea nueva. Una línea
+    /// de metacomando descartada **no** termina la lectura: se pide la siguiente. Y una frontera
+    /// termina la sección **sin entregar su línea**, que es de la sección siguiente.
+    ///
+    /// El corte por tope se comprueba **entre líneas** —con lo pendiente ya vaciado y `en_curso`
+    /// vacío—, de modo que el tramo retenido acaba en un borde de línea y la continuación que lo
+    /// completa arranca justo ahí sin tener que recordar media línea. La cota que sale de ahí es el
+    /// tope **más la línea en curso**, no el tope exacto: el tope se mira cuando esa línea ya se
+    /// entregó.
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -1439,6 +1647,7 @@ impl AsyncRead for SeccionDelVolcado<'_> {
 
                 buf.put_slice(&pendientes[..a_entregar]);
                 this.consumido += a_entregar;
+                this.entregados += a_entregar;
 
                 if this.consumido == this.pendiente.len() {
                     this.pendiente.clear();
@@ -1448,12 +1657,21 @@ impl AsyncRead for SeccionDelVolcado<'_> {
                 return Poll::Ready(Ok(()));
             }
 
-            // 2. Una sección acabada entrega un fin de fichero: el `stdin` del `psql` se cierra.
+            // 2. El tope de retención, **entre líneas** y ya vaciado lo pendiente: se devuelve un fin
+            //    de fichero **sin** marcar `acabada`. La sección no terminó —se cortó la retención—
+            //    y quien la sigue leyendo lo hace por una continuación en la misma posición.
+            if let Some(tope) = this.tope
+                && this.entregados >= tope
+            {
+                return Poll::Ready(Ok(()));
+            }
+
+            // 3. Una sección acabada entrega un fin de fichero: el `stdin` del `psql` se cierra.
             if this.acabada {
                 return Poll::Ready(Ok(()));
             }
 
-            // 3. La línea siguiente, o el fin del volcado.
+            // 4. La línea siguiente, o el fin del volcado.
             let linea = match leer_una_linea(this.lineas, &mut this.en_curso, cx) {
                 Poll::Ready(Ok(Some(linea))) => linea,
                 Poll::Ready(Ok(None)) => {
@@ -1466,7 +1684,7 @@ impl AsyncRead for SeccionDelVolcado<'_> {
                 Poll::Pending => return Poll::Pending,
             };
 
-            // 4. Qué hacer con la línea lo decide el troceador: contenido, descarte o frontera.
+            // 5. Qué hacer con la línea lo decide el troceador: contenido, descarte o frontera.
             match this.troceador.linea(&linea) {
                 Instruccion::Contenido(contenido) => {
                     // El préstamo sale de `linea`, que vive hasta aquí: se copia para entregarlo.
@@ -1598,9 +1816,11 @@ mod tests {
     use tokio::io::{AsyncReadExt, BufReader};
 
     use super::{
-        CaminoDeRestauracion, ErrorDeRestauracion, EscritorDelVolcado, Reparto, SeccionDelVolcado,
-        TunelDeRestauracion, comando, ejecutar_las_ordenes, orden_de_una_seccion,
-        parece_cadena_de_conexion, soporta_restrict, tunel_de_restauracion, version_de_psql,
+        CaminoDeRestauracion, ErrorDeRestauracion, EscritorDelVolcado, LectorDelVolcado,
+        PrimerTramo, Reparto, SeccionDelVolcado, TOPE_DEL_PRIMER_TRAMO, TunelDeRestauracion,
+        comando, ejecutar_las_ordenes, entrada_de_la_primera_seccion, orden_de_una_seccion,
+        parece_cadena_de_conexion, retener_la_primera_seccion, soporta_restrict,
+        tunel_de_restauracion, version_de_psql,
     };
     use crate::db::entities::{ObjetivoDeRestauracion, TipoDeTarget};
     use crate::docker::{Canal, Cliente, Orden, Trozo};
@@ -1882,13 +2102,518 @@ mod tests {
         let (_contenedor, _ordenes, reparto) = por_contenedor(&objetivo_postgresql(None));
         let (plantilla, _base_inicial) = reparto_de_postgres(reparto);
 
-        let orden = orden_de_una_seccion(&plantilla, "-c");
+        let orden = orden_de_una_seccion(&plantilla, "-c", false);
 
         assert_eq!(
             orden.cmd,
             argv(&["psql", "-X", "-U", "operador", "-d", "-c"]),
             "la base que empieza por `-` no queda como valor de `-d`: {:?}",
             orden.cmd
+        );
+    }
+
+    // ── La sección de globals y `ON_ERROR_STOP` (#246) ────────────────────────
+    //
+    // La política: la primera sección de un `pg_dumpall` (globals) se tolera —sin
+    // `ON_ERROR_STOP`—; la de un `pg_dump` de una sola base, y todas las que abre un `\connect`,
+    // llevan `-v ON_ERROR_STOP=1`. Se decide por **estructura** —si el primer tramo termina en un
+    // `\connect`—, y por eso se prueba aquí sin motor.
+
+    /// La plantilla de `psql` de una sección, que es la de las pruebas puras de `orden`.
+    fn plantilla_de_postgres() -> Orden {
+        let (_contenedor, _ordenes, reparto) = por_contenedor(&objetivo_postgresql(None));
+        reparto_de_postgres(reparto).0
+    }
+
+    /// **Las secciones de base llevan `-v` y `ON_ERROR_STOP=1` como dos argv separados (#244).**
+    ///
+    /// Y ninguna opción con espacio incrustado: `-v ON_ERROR_STOP=1` pegado en un solo argv hace
+    /// que `psql` lea la variable como `" ON_ERROR_STOP"` y aborte.
+    #[test]
+    fn orden_de_una_seccion_siempre_lleva_on_error_stop() {
+        let plantilla = plantilla_de_postgres();
+        let orden = orden_de_una_seccion(&plantilla, "tienda", true);
+
+        assert_eq!(
+            orden.cmd,
+            argv(&[
+                "psql",
+                "-X",
+                "-U",
+                "operador",
+                "-d",
+                "tienda",
+                "-v",
+                "ON_ERROR_STOP=1",
+            ]),
+            "una sección de base no lleva `-v ON_ERROR_STOP=1`: {:?}",
+            orden.cmd
+        );
+        assert!(
+            orden.cmd.iter().all(|argumento| !argumento.contains(' ')),
+            "un argv lleva un espacio incrustado —regresión del `-v ON_ERROR_STOP=1` pegado \
+             (#244)—: {:?}",
+            orden.cmd
+        );
+        assert_eq!(
+            orden.env, plantilla.env,
+            "la orden de la sección perdió la credencial"
+        );
+    }
+
+    /// **La sección de globals va sin `-v` ni `ON_ERROR_STOP`**, y conserva el `env`.
+    #[test]
+    fn orden_de_una_seccion_puede_ir_sin_on_error_stop() {
+        let plantilla = plantilla_de_postgres();
+        let orden = orden_de_una_seccion(&plantilla, "globals", false);
+
+        assert_eq!(
+            orden.cmd,
+            argv(&["psql", "-X", "-U", "operador", "-d", "globals"]),
+            "la sección de globals no puede llevar `-v ON_ERROR_STOP=1`: {:?}",
+            orden.cmd
+        );
+        assert!(
+            !orden
+                .cmd
+                .iter()
+                .any(|argumento| argumento == "-v" || argumento == "ON_ERROR_STOP=1"),
+            "la sección tolerante lleva los flags: {:?}",
+            orden.cmd
+        );
+        assert!(
+            orden.cmd.iter().all(|argumento| !argumento.contains(' ')),
+            "un argv lleva un espacio incrustado: {:?}",
+            orden.cmd
+        );
+        assert_eq!(orden.env, plantilla.env);
+    }
+
+    /// Retiene el primer tramo de `volcado` con el `tope` dado, por el puente real.
+    async fn retener(volcado: &[u8], tope: usize, base_inicial: &str) -> (PrimerTramo, bool) {
+        let TunelDeRestauracion { escritor, lector } =
+            tunel_de_restauracion("volcado-de-prueba.sql", 4);
+        let hilo = alimentar_el_tunel(escritor, volcado.to_vec());
+
+        let mut lineas = BufReader::new(lector);
+        let mut troceador = Troceador::nuevo(base_inicial);
+        let mut fin_del_volcado = false;
+
+        let tramo =
+            retener_la_primera_seccion(&mut lineas, &mut troceador, &mut fin_del_volcado, tope)
+                .await
+                .expect("el volcado de prueba llega entero");
+
+        hilo.join().expect("el hilo del volcado no se puede caer");
+        (tramo, fin_del_volcado)
+    }
+
+    /// **La primera sección de un volcado global termina en `\connect`: es globals, tolerante.**
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn la_primera_seccion_de_un_volcado_global_es_tolerante() {
+        let volcado = b"CREATE ROLE lector;\n\
+                        ALTER ROLE lector WITH LOGIN;\n\
+                        \\connect base1\n\
+                        CREATE TABLE t (n int);\n";
+
+        let (tramo, fin_del_volcado) = retener(volcado, TOPE_DEL_PRIMER_TRAMO, "postgres").await;
+
+        assert!(
+            tramo.es_globals,
+            "la sección de globals no se reconoció por su `\\connect`: {tramo:?}"
+        );
+        assert_eq!(
+            tramo.retenido.as_slice(),
+            b"CREATE ROLE lector;\nALTER ROLE lector WITH LOGIN;\n".as_slice(),
+            "el tramo retenido no es el contenido de globals sin la línea del `\\connect`"
+        );
+        assert!(
+            !fin_del_volcado,
+            "tras una frontera el volcado sigue vivo: la bandera de fin no puede estar puesta"
+        );
+    }
+
+    /// **La primera sección de un volcado de una sola base no tiene `\connect`: es estricta.**
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn la_primera_seccion_de_un_volcado_de_una_base_es_estricta() {
+        let volcado = b"CREATE TABLE t (n int);\n\
+                        INSERT INTO t VALUES (1);\n";
+
+        let (tramo, fin_del_volcado) = retener(volcado, TOPE_DEL_PRIMER_TRAMO, "almacen").await;
+
+        assert!(
+            !tramo.es_globals,
+            "un volcado de una sola base no es globals: {tramo:?}"
+        );
+        assert_eq!(
+            tramo.retenido.as_slice(),
+            volcado.as_slice(),
+            "el tramo no es el volcado entero"
+        );
+        assert!(
+            fin_del_volcado,
+            "el volcado de una sola base termina en su primera sección"
+        );
+    }
+
+    /// **Un primer tramo que agota el tope no es globals**, y el volcado no ha terminado.
+    ///
+    /// Es el caso de un `pg_dump` de una sola base mayor que el tope de retención: se corta la
+    /// retención (sin frontera), se clasifica como **base** —fail-closed— y el volcado sigue vivo
+    /// para entregarse por la continuación.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn un_primer_tramo_que_agota_el_tope_no_es_globals() {
+        const TOPE: usize = 64;
+
+        // Un volcado de una sola base con más bytes que el tope, sin ningún `\connect`.
+        let mut volcado = Vec::new();
+        for _ in 0..16 {
+            volcado.extend_from_slice(b"CREATE TABLE t (n int);\n");
+        }
+        assert!(volcado.len() > TOPE);
+
+        let (tramo, fin_del_volcado) = retener(&volcado, TOPE, "almacen").await;
+
+        assert!(
+            !tramo.es_globals,
+            "un tramo cortado por el tope no puede clasificarse como globals: {tramo:?}"
+        );
+        assert!(
+            tramo.retenido.len() >= TOPE,
+            "el tramo retenido ({}) no llegó al tope ({TOPE})",
+            tramo.retenido.len()
+        );
+        assert!(
+            !fin_del_volcado,
+            "el volcado no terminó: se cortó la retención por el tope"
+        );
+    }
+
+    /// **Los metacomandos descartados no entran en el tramo retenido.**
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn los_metacomandos_no_entran_en_el_tramo_retenido() {
+        let volcado = b"CREATE ROLE lector;\n\
+                        \\! touch /tmp/pwned-del-metacomando\n\
+                        \\restrict nonce-que-no-debe-pasar\n\
+                        ALTER ROLE lector WITH LOGIN;\n\
+                        \\connect base1\n\
+                        CREATE TABLE t (n int);\n";
+
+        let (tramo, _fin_del_volcado) = retener(volcado, TOPE_DEL_PRIMER_TRAMO, "postgres").await;
+
+        assert!(
+            tramo.es_globals,
+            "el volcado acaba en `\\connect`: es globals"
+        );
+
+        let texto = String::from_utf8_lossy(&tramo.retenido);
+        for prohibido in ["\\!", "touch", "pwned", "\\restrict"] {
+            assert!(
+                !texto.contains(prohibido),
+                "el tramo retenido lleva `{prohibido}`, que es un metacomando descartable: {texto}"
+            );
+        }
+        assert!(
+            texto.contains("CREATE ROLE lector") && texto.contains("ALTER ROLE lector"),
+            "el contenido legítimo del tramo no llegó entero: {texto}"
+        );
+    }
+
+    // ── La entrada de la primera sección: el camino completo de bytes ─────────
+    //
+    // `retener_la_primera_seccion` decide el tramo y su clasificación, pero lo que el `stdin` de la
+    // primera orden recibe es la **composición** de tres lectores —guarda, tramo y continuación—.
+    // Estas pruebas la drenan entera por el túnel real, sin motor, y fijan los bordes que la
+    // retención sola no ve: la última línea sin `\n`, la continuación inerte tras una frontera, el
+    // volcado vacío y el tope que cae justo en la frontera.
+
+    /// La guarda `\restrict` de las pruebas, con la forma del nonce real —32 dígitos hex—.
+    const GUARDA: &[u8] = b"\\restrict 0123456789abcdef0123456789abcdef\n";
+
+    /// Una [`SeccionDelVolcado`] como la compone el flujo, sin tope.
+    ///
+    /// `acabada` en `true` es la continuación **inerte** —la del tramo que ya se cerró en frontera
+    /// o en el fin del volcado—; en `false`, la sección del bucle, que sigue leyendo el volcado.
+    fn una_continuacion<'a>(
+        lineas: &'a mut BufReader<LectorDelVolcado>,
+        troceador: &'a mut Troceador,
+        fin_del_volcado: &'a mut bool,
+        acabada: bool,
+        pendiente: Vec<u8>,
+    ) -> SeccionDelVolcado<'a> {
+        SeccionDelVolcado {
+            lineas,
+            troceador,
+            pendiente,
+            consumido: 0,
+            en_curso: Vec::new(),
+            acabada,
+            entregados: 0,
+            tope: None,
+            fin_del_volcado,
+        }
+    }
+
+    /// **La entrada de la primera sección entrega la guarda y el volcado entero, byte a byte.**
+    ///
+    /// El volcado de una sola base acaba en una última línea **sin `\n`**: el adaptador tiene que
+    /// entregarla tal cual, ni recortarla ni añadirle un terminador, y la guarda `\restrict` tiene
+    /// que ir delante de todo el contenido.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn la_entrada_de_la_primera_seccion_entrega_el_volcado_entero() {
+        let volcado = b"CREATE TABLE t (n int);\nINSERT INTO t VALUES (1);";
+
+        let TunelDeRestauracion { escritor, lector } =
+            tunel_de_restauracion("volcado-de-una-base.sql", 4);
+        let hilo = alimentar_el_tunel(escritor, volcado.to_vec());
+
+        let mut lineas = BufReader::new(lector);
+        let mut troceador = Troceador::nuevo("almacen");
+        let mut fin_del_volcado = false;
+
+        let tramo = retener_la_primera_seccion(
+            &mut lineas,
+            &mut troceador,
+            &mut fin_del_volcado,
+            TOPE_DEL_PRIMER_TRAMO,
+        )
+        .await
+        .expect("el volcado de prueba llega entero");
+        assert!(!tramo.es_globals, "una sola base no es globals");
+
+        let continuacion = una_continuacion(
+            &mut lineas,
+            &mut troceador,
+            &mut fin_del_volcado,
+            true,
+            Vec::new(),
+        );
+        let mut entrada =
+            entrada_de_la_primera_seccion(GUARDA.to_vec(), tramo.retenido, continuacion);
+
+        let mut entregado = Vec::new();
+        entrada
+            .read_to_end(&mut entregado)
+            .await
+            .expect("la entrada se lee entera");
+
+        hilo.join().expect("el hilo del volcado no se puede caer");
+
+        let mut esperado = GUARDA.to_vec();
+        esperado.extend_from_slice(volcado);
+
+        assert_eq!(
+            entregado, esperado,
+            "la entrada no entrega la guarda y el volcado entero, byte a byte"
+        );
+        assert!(
+            entregado.starts_with(b"\\restrict "),
+            "la guarda `\\restrict` no va delante del contenido: {entregado:?}"
+        );
+    }
+
+    /// **Una continuación inerte no entrega nada ni se traga la sección siguiente.**
+    ///
+    /// El tramo termina en la frontera `\connect` de un `pg_dumpall`: es globals, y la entrada de su
+    /// orden acaba en el tramo. La continuación nace acabada —entrega un fin de fichero sin tocar el
+    /// volcado—, así que la bandera de fin sigue en falso y la sección siguiente se entrega después,
+    /// con su propia [`SeccionDelVolcado`] y la guarda delante.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn la_continuacion_inerte_no_entrega_nada_ni_toca_el_volcado() {
+        let globals = b"CREATE ROLE lector;\nALTER ROLE lector WITH LOGIN;\n";
+        let base = b"CREATE TABLE t (n int);\nINSERT INTO t VALUES (1);\n";
+
+        let mut volcado = globals.to_vec();
+        volcado.extend_from_slice(b"\\connect base1\n");
+        volcado.extend_from_slice(base);
+
+        let TunelDeRestauracion { escritor, lector } =
+            tunel_de_restauracion("volcado-global.sql", 4);
+        let hilo = alimentar_el_tunel(escritor, volcado);
+
+        let mut lineas = BufReader::new(lector);
+        let mut troceador = Troceador::nuevo("postgres");
+        let mut fin_del_volcado = false;
+
+        let tramo = retener_la_primera_seccion(
+            &mut lineas,
+            &mut troceador,
+            &mut fin_del_volcado,
+            TOPE_DEL_PRIMER_TRAMO,
+        )
+        .await
+        .expect("el volcado de prueba llega entero");
+        assert!(
+            tramo.es_globals,
+            "el tramo termina en `\\connect`: es globals"
+        );
+
+        // La entrada de la orden de globals: guarda y tramo, con la continuación inerte.
+        {
+            let continuacion = una_continuacion(
+                &mut lineas,
+                &mut troceador,
+                &mut fin_del_volcado,
+                true,
+                Vec::new(),
+            );
+            let mut entrada =
+                entrada_de_la_primera_seccion(GUARDA.to_vec(), tramo.retenido, continuacion);
+
+            let mut entregado = Vec::new();
+            entrada
+                .read_to_end(&mut entregado)
+                .await
+                .expect("la entrada se lee entera");
+
+            let mut esperado = GUARDA.to_vec();
+            esperado.extend_from_slice(globals);
+            assert_eq!(
+                entregado, esperado,
+                "la continuación inerte se tragó la sección siguiente"
+            );
+        }
+
+        assert!(
+            !fin_del_volcado,
+            "tras una frontera el volcado sigue vivo: la continuación inerte no puede marcarlo \
+             como terminado"
+        );
+
+        // La sección siguiente la entrega el bucle con su propia sección y su guarda delante.
+        let mut segunda = una_continuacion(
+            &mut lineas,
+            &mut troceador,
+            &mut fin_del_volcado,
+            false,
+            GUARDA.to_vec(),
+        );
+        let mut entregado = Vec::new();
+        segunda
+            .read_to_end(&mut entregado)
+            .await
+            .expect("la sección siguiente se lee entera");
+        drop(segunda);
+
+        hilo.join().expect("el hilo del volcado no se puede caer");
+
+        let mut esperado = GUARDA.to_vec();
+        esperado.extend_from_slice(base);
+        assert_eq!(
+            entregado, esperado,
+            "la sección siguiente no llegó entera después de la frontera"
+        );
+        assert!(
+            fin_del_volcado,
+            "la última sección tiene que marcar el fin del volcado"
+        );
+    }
+
+    /// **Un volcado vacío entrega solo la guarda.**
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn un_volcado_vacio_entrega_solo_la_guarda() {
+        let TunelDeRestauracion { escritor, lector } =
+            tunel_de_restauracion("volcado-vacio.sql", 4);
+        let hilo = alimentar_el_tunel(escritor, Vec::new());
+
+        let mut lineas = BufReader::new(lector);
+        let mut troceador = Troceador::nuevo("almacen");
+        let mut fin_del_volcado = false;
+
+        let tramo = retener_la_primera_seccion(
+            &mut lineas,
+            &mut troceador,
+            &mut fin_del_volcado,
+            TOPE_DEL_PRIMER_TRAMO,
+        )
+        .await
+        .expect("un volcado vacío llega entero");
+        assert!(
+            tramo.retenido.is_empty(),
+            "un volcado vacío no retiene nada"
+        );
+        assert!(
+            fin_del_volcado,
+            "un volcado vacío termina en su primera sección"
+        );
+        assert!(!tramo.es_globals, "un volcado vacío no es globals");
+
+        let continuacion = una_continuacion(
+            &mut lineas,
+            &mut troceador,
+            &mut fin_del_volcado,
+            true,
+            Vec::new(),
+        );
+        let mut entrada =
+            entrada_de_la_primera_seccion(GUARDA.to_vec(), tramo.retenido, continuacion);
+
+        let mut entregado = Vec::new();
+        entrada
+            .read_to_end(&mut entregado)
+            .await
+            .expect("la entrada se lee entera");
+
+        hilo.join().expect("el hilo del volcado no se puede caer");
+
+        assert_eq!(
+            entregado,
+            GUARDA.to_vec(),
+            "un volcado vacío tiene que entregar solo la guarda"
+        );
+    }
+
+    /// **Una frontera justo en el tope se clasifica como base —fail-closed— y no entra en el tramo.**
+    ///
+    /// El tope es exactamente lo que ocupan los globals: el corte cae entre su última línea y el
+    /// `\connect`, sin llegar a leerlo. La clasificación no ve frontera, así que trata la sección
+    /// como de base —con `ON_ERROR_STOP`— y la línea del `\connect` no viaja en el tramo.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn una_frontera_justo_en_el_tope_clasifica_como_base() {
+        let globals = b"CREATE ROLE lector;\nALTER ROLE lector WITH LOGIN;\n";
+
+        let mut volcado = globals.to_vec();
+        volcado.extend_from_slice(b"\\connect base1\n");
+        volcado.extend_from_slice(b"CREATE TABLE t (n int);\n");
+
+        let TunelDeRestauracion { escritor, lector } =
+            tunel_de_restauracion("volcado-en-el-tope.sql", 4);
+        let hilo = alimentar_el_tunel(escritor, volcado);
+
+        let mut lineas = BufReader::new(lector);
+        let mut troceador = Troceador::nuevo("postgres");
+        let mut fin_del_volcado = false;
+
+        let tramo = retener_la_primera_seccion(
+            &mut lineas,
+            &mut troceador,
+            &mut fin_del_volcado,
+            globals.len(),
+        )
+        .await
+        .expect("el volcado de prueba llega entero");
+
+        hilo.join().expect("el hilo del volcado no se puede caer");
+
+        assert!(
+            !tramo.es_globals,
+            "una frontera justo en el tope no puede clasificarse como globals: {tramo:?}"
+        );
+        assert_eq!(
+            tramo.retenido.as_slice(),
+            globals.as_slice(),
+            "el tramo tiene que ser exactamente los globals"
+        );
+        assert!(
+            !fin_del_volcado,
+            "el volcado sigue vivo: se cortó la retención por el tope"
+        );
+        assert!(
+            !tramo
+                .retenido
+                .windows(b"\\connect".len())
+                .any(|ventana| ventana == b"\\connect"),
+            "el tramo incluye la línea del `\\connect`, que es de la sección siguiente: {tramo:?}"
         );
     }
 
@@ -2617,6 +3342,8 @@ mod tests {
             consumido: 0,
             en_curso: Vec::new(),
             acabada: false,
+            entregados: 0,
+            tope: None,
             fin_del_volcado: &mut fin_del_volcado,
         };
 
@@ -3918,6 +4645,138 @@ chmod +x /tmp/cliente
                 panic!("con ON_ERROR_STOP=1, un error SQL debe fallar la restauración: {otro:?}")
             }
         }
+
+        hilo.join().expect("el hilo del volcado no se puede caer");
+        contenedor.retirar().await;
+    }
+
+    /// Guion de doble que captura los argumentos **de cada base** en `/tmp/args-<base>`, acumulando
+    /// (`>>`), y drena su `stdin` antes de salir.
+    ///
+    /// Acumular es lo que permite contar invocaciones por base: cada invocación añade su base y,
+    /// si los lleva, los flags. Y drenar el `stdin` hace determinista el cierre de la entrega frente
+    /// al del proceso —el doble lee el volcado entero antes de salir—, así que no depende de qué
+    /// mitad gane la carrera.
+    const GUION_DEL_DOBLE_POR_BASE: &str = r#"cat > /tmp/cliente <<'KESTO'
+#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo 'psql (PostgreSQL) 18.6'
+  exit 0
+fi
+base="$1"
+printf '%s\n' "$@" >> "/tmp/args-$base"
+cat > /dev/null
+KESTO
+chmod +x /tmp/cliente
+"#;
+
+    /// **`ON_ERROR_STOP` no se inyecta en la sección de globals, y sí en cada base (#246).**
+    ///
+    /// Un volcado global de tres secciones: la de globals (que va a `postgres`) y dos bases abiertas
+    /// por `\connect`. El doble captura los argumentos de cada invocación en `/tmp/args-<base>`. La
+    /// sección de globals tiene que correr **sin** `-v`/`ON_ERROR_STOP` —esa tolerancia es lo que
+    /// permite restaurar el `pg_dumpall`, que choca con los objetos de sistema— y cada base **con**
+    /// ellos. Y cada base se invoca **una sola vez**: el tramo retenido no arrastra la sección
+    /// siguiente.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requiere un motor de contenedores, y el CI no levanta ninguno: se ejecuta con cargo test -- --ignored"]
+    async fn on_error_stop_no_se_inyecta_en_la_seccion_de_globals() {
+        let cliente = cliente_del_motor().expect("hace falta un socket de Docker o Podman");
+        let contenedor =
+            ContenedorDePrueba::nuevo("on_error_stop_no_se_inyecta_en_la_seccion_de_globals").await;
+        texto_de_una_orden(&cliente, contenedor.nombre(), GUION_DEL_DOBLE_POR_BASE).await;
+
+        let volcado = b"CREATE ROLE roleglobal;\n\
+                        \\connect base1\n\
+                        CREATE TABLE t1 (x int);\n\
+                        \\connect base2\n\
+                        CREATE TABLE t2 (y int);\n"
+            .to_vec();
+        let TunelDeRestauracion { escritor, lector } = tunel_de_restauracion("volcado.sql", 4);
+        let hilo = alimentar_el_tunel(escritor, volcado);
+
+        let codigo = ejecutar_las_ordenes(
+            &cliente,
+            contenedor.nombre(),
+            &[],
+            reparto_de_args("postgres"),
+            None,
+            lector,
+            INACTIVIDAD_DE_PRUEBA,
+        )
+        .await
+        .expect("las tres secciones salen con cero, así que no hay fallo que devolver");
+
+        assert_eq!(codigo, 0, "el reparto entero sale con cero");
+
+        // Globals: la base sola, sin flags, y una única invocación (el fichero entero es una línea).
+        let globals =
+            texto_de_una_orden(&cliente, contenedor.nombre(), "cat /tmp/args-postgres").await;
+        assert_eq!(
+            globals, "postgres",
+            "la sección de globals recibió los flags o se invocó más de una vez: {globals:?}"
+        );
+
+        // Cada base: la base, luego `-v` y `ON_ERROR_STOP=1`, y una única invocación.
+        for base in ["base1", "base2"] {
+            let args = texto_de_una_orden(
+                &cliente,
+                contenedor.nombre(),
+                &format!("cat /tmp/args-{base}"),
+            )
+            .await;
+            assert_eq!(
+                args,
+                format!("{base}\n-v\nON_ERROR_STOP=1"),
+                "la sección de `{base}` no recibió `-v ON_ERROR_STOP=1` como dos argv (o se invocó \
+                 más de una vez): {args:?}"
+            );
+        }
+
+        hilo.join().expect("el hilo del volcado no se puede caer");
+        contenedor.retirar().await;
+    }
+
+    /// **`ON_ERROR_STOP` sí se inyecta en el volcado de una sola base (#246).**
+    ///
+    /// Un volcado sin ningún `\connect`: la retención no encuentra frontera, así que la única
+    /// sección se clasifica como de **base** y lleva los flags. Se invoca **una sola vez** —el
+    /// volcado entero se entregó en esa sección, sin una segunda pasada—.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requiere un motor de contenedores, y el CI no levanta ninguno: se ejecuta con cargo test -- --ignored"]
+    async fn on_error_stop_se_inyecta_en_el_volcado_de_una_sola_base() {
+        let cliente = cliente_del_motor().expect("hace falta un socket de Docker o Podman");
+        let contenedor =
+            ContenedorDePrueba::nuevo("on_error_stop_se_inyecta_en_el_volcado_de_una_sola_base")
+                .await;
+        texto_de_una_orden(&cliente, contenedor.nombre(), GUION_DEL_DOBLE_POR_BASE).await;
+
+        let volcado = b"CREATE TABLE t (n int);\n\
+                        INSERT INTO t VALUES (1);\n"
+            .to_vec();
+        let TunelDeRestauracion { escritor, lector } = tunel_de_restauracion("volcado.sql", 4);
+        let hilo = alimentar_el_tunel(escritor, volcado);
+
+        let codigo = ejecutar_las_ordenes(
+            &cliente,
+            contenedor.nombre(),
+            &[],
+            reparto_de_args("almacen"),
+            None,
+            lector,
+            INACTIVIDAD_DE_PRUEBA,
+        )
+        .await
+        .expect("la única sección sale con cero");
+
+        assert_eq!(codigo, 0, "el volcado de una sola base sale con cero");
+
+        let args = texto_de_una_orden(&cliente, contenedor.nombre(), "cat /tmp/args-almacen").await;
+        assert_eq!(
+            args, "almacen\n-v\nON_ERROR_STOP=1",
+            "la única sección no recibió `-v ON_ERROR_STOP=1` como dos argv (o se invocó más de \
+             una vez): {args:?}"
+        );
 
         hilo.join().expect("el hilo del volcado no se puede caer");
         contenedor.retirar().await;
