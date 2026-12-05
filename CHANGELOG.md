@@ -1,4 +1,37 @@
 # Changelog
+## [0.23.0] - 2026-12-05
+
+### Bug Fixes
+
+- *(restauracion)* Clasificar la primera sección por estructura
+
+### Documentation
+
+- Archivar change y documentar FEATURE-064 (issue #244)
+- *(Feature-061)* Registrar doc de pestañas en el modal
+- *(Feature-061)* Marcar task 3.3 completada en change archivado
+- *(restauracion)* Política por estructura y cota real
+- Cerrar el plan 065 tras el merge de #246
+- Argon2id, rotación y cierre de la feature 066
+- Cerrar las casillas 9.3 y 9.4 del change
+
+### Features
+
+- SEC-19 token pagination (Closes #168)
+- *(crypto)* Sobre `v2:` con Argon2id y sal persistida por valor
+
+### Performance
+
+- *(api)* Los listados calculan `has_*` en SQL y no descifran
+
+### Testing
+
+- *(e2e)* Restaurar dos veces un pg_dump de una base falla
+## [0.22.1] - 2026-12-03
+
+### Miscellaneous Tasks
+
+- Release v0.22.1
 ## [0.22.0] - 2026-12-01
 
 ### Bug Fixes
