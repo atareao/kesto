@@ -13,7 +13,7 @@ La clave maestra mide **32 caracteres como mínimo** y una más corta —o **vac
 
 ### Modo de desarrollo (sin OIDC)
 
-Sin ninguna de las `OIDC_*` el modo es `Disabled`, y **no basta con `KESTO_MASTER_KEY`**: el modo de desarrollo exige el permiso explícito `KESTO_ALLOW_INSECURE=1` y una dirección de escucha de **loopback**, así que no se publica. En ese modo `GET /api/v1/health` contesta `auth_mode: "disabled"` —eso es lo que hay que consultar para comprobar qué modo está activo— y el arranque lo anuncia con un `WARN`.
+Sin ninguna de las `OIDC_*` el modo es `Disabled`, y **no basta con `KESTO_MASTER_KEY`**: el modo de desarrollo exige el permiso explícito `KESTO_ALLOW_INSECURE=1` y una dirección de escucha de **loopback**, así que no se publica. En ese modo `GET /api/v1/health` es pública pero **no describe el despliegue**: contesta solo la envoltura con `data` vacío, ni versión ni modo, y el arranque lo anuncia con un `WARN`. El modo se comprueba **por comportamiento**, con `GET /api/v1/auth/session`: `404` en `Disabled` y `401` sin sesión en modo OIDC.
 
 El modo exige el **permiso explícito** `KESTO_ALLOW_INSECURE=1` **y** una dirección de escucha de **loopback**: sin el permiso el proceso se niega a arrancar, y con él `BIND_ADDRESS=0.0.0.0:8080` sigue siendo error. Es lo que convierte un despliegue que perdió sus `OIDC_*` en un arranque fallido en vez de un panel abierto en el puerto publicado.
 
