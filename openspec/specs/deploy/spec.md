@@ -331,6 +331,12 @@ La base SQLite SHALL vivir en el volumen nombrado `kesto_data` montado en `/app/
 - **THEN** SHALL contestar `401`
 - **AND** en modo `Disabled` la misma ruta SHALL contestar `404`
 
+#### Scenario: El smoke test conserva el contenedor y sus logs
+- **GIVEN** el contenedor del smoke test en marcha
+- **WHEN** el runner comprueba `docker inspect -f '{{.State.Running}}'`
+- **THEN** SHALL exigir `true` y, si no lo es, SHALL volcar `docker logs` del contenedor
+- **AND** el fallo SHALL impedir el ensamblado del manifest multi-arquitectura
+
 #### Scenario: El mismo contenedor sirve el panel
 - **GIVEN** el contenedor recién arrancado
 - **WHEN** se pide `GET /`
