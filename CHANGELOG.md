@@ -1,10 +1,30 @@
 # Changelog
+## [0.24.0] - 2026-12-05
+
+### Documentation
+
+- *(openspec)* Propuesta para resolver el DNS del endpoint (#182)
+- *(feature-067)* Entrega, estado y seguimiento del pinning (#182)
+- *(openspec)* Archivar endpoint-resolucion-dns en api-resources
+- *(openspec)* Cerrar el registro del change con el PR #264
+
+### Features
+
+- *(api)* Resolver el nombre del endpoint en el borde (#182)
+
+### Miscellaneous Tasks
+
+- *(plans)* Dar por cerrado PLAN-068 tras la entrega de #182
 ## [0.23.5] - 2026-12-05
 
 ### Documentation
 
 - Registrar alerta Dependabot #4 (rsa 0.9.10) como riesgo aceptado en seguimiento (#260)
 - *(plans)* Archivar PLAN-067 (SEC-19/20/21, TDD campaign #168)
+
+### Miscellaneous Tasks
+
+- Release v0.23.5
 ## [0.23.4] - 2026-12-05
 
 ### Miscellaneous Tasks
