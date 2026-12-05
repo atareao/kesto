@@ -39,7 +39,7 @@ Un segundo pool sobre el mismo fichero no da la cara en el acto: SQLite lo acept
 
 `PUT /:id` SHALL ser **reemplazo completo** de los campos mutables, y `id` y `created_at` NO SHALL entrar en él: el identificador no se reescribe —cambiarlo por el cuerpo sería crear otra fila donde ya había una y dejar huérfanas las referencias— y `created_at` es la fecha de nacimiento de la fila, no un campo editable, así que reescribirla cambiaría el orden de los listados. La única excepción a la sustitución completa son las credenciales, y la fija un requisito posterior de esta capability: un secreto **ausente** conserva el valor almacenado.
 
-El listado SHALL contestar `200` con un **array** en `data`, y el listado de una tabla sin filas SHALL contestar `200` con un **array vacío**. NO SHALL contestar `404`, que diría que la colección no existe, y NO SHALL contestar `data` nulo, que obligaría al panel a distinguir dos formas de vacío —la colección sin filas y la colección ausente— cuando solo hay una.
+El listado SHALL contestar `200` con una **envoltura paginada** en `data` —`items`, `total`, `limit`, `offset` y `next_page`—, y el listado de una tabla sin filas SHALL contestar `200` con `items` vacío y `total` `0`. NO SHALL contestar `404`, que diría que la colección no existe, y NO SHALL contestar `data` nulo, que obligaría al panel a distinguir dos formas de vacío —la colección sin filas y la colección ausente— cuando solo hay una.
 
 #### Scenario: Cada una de las cinco rutas contesta lo suyo
 - **GIVEN** el router con una sesión válida
@@ -47,17 +47,19 @@ El listado SHALL contestar `200` con un **array** en `data`, y el listado de una
 - **THEN** cada una SHALL contestar el código que le corresponde con la envoltura
 - **AND** las cinco SHALL existir, sin contestar `404` ninguna por no estar declarada
 
-#### Scenario: El listado contesta 200 con un array en data
+#### Scenario: El listado contesta 200 con la primera página
 - **GIVEN** dos recursos dados de alta
 - **WHEN** se pide el listado
 - **THEN** SHALL contestar `200`
-- **AND** `data` SHALL ser un array con los dos
+- **AND** `data.items` SHALL traer los dos
+- **AND** `data.total`, `data.limit` y `data.offset` SHALL ser `2`, `50` y `0`
 
-#### Scenario: Una tabla vacía lista un array vacío
+#### Scenario: Una tabla vacía lista una página vacía
 - **GIVEN** una base migrada sin ninguna fila en la tabla
 - **WHEN** se pide el listado
 - **THEN** SHALL contestar `200`
-- **AND** `data` SHALL ser un array vacío
+- **AND** `data.items` SHALL ser un array vacío
+- **AND** `data.total` SHALL ser `0`
 - **AND** NO SHALL contestar `404` ni `data` nulo
 
 ### Requirement: Las respuestas llevan tipos propios de la API y nunca las entidades de la base

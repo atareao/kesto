@@ -1,15 +1,15 @@
 # api-shell Specification
 
 ## Purpose
-La forma de la API HTTP: la envoltura JSON única de las respuestas y de los errores, el modelo de error con su traducción a códigos y los dos *fallbacks* que garantizan que ninguna respuesta salga sin envoltura, la única excepción a esa envoltura —el stream de eventos, que no es JSON— y el endpoint de salud que el contenedor necesita para su `healthcheck`. Fija la envoltura antes de que existan endpoints que la consuman, para que ninguno improvise la suya; y la salud se limita a la versión y al modo de autenticación porque es un endpoint sin sesión y no tiene por qué describir el despliegue.
+La forma de la API HTTP: la envoltura JSON única de las respuestas y de los errores, el modelo de error con su traducción a códigos y los dos *fallbacks* que garantizan que ninguna respuesta salga sin envoltura, la única excepción a esa envoltura —el stream de eventos, que no es JSON— y el endpoint de salud que el contenedor necesita para su `healthcheck`. Fija la envoltura antes de que existan endpoints que la consuman, para que ninguno improvise la suya; y la salud se limita a un `data` vacío porque es un endpoint sin sesión y no tiene por qué describir el despliegue.
 
 ## Requirements
 
 ### Requirement: La salud contesta sin sesión y sin describir el despliegue
 
-`GET /api/v1/health` SHALL contestar `200` sin exigir autenticación, y SHALL limitar su cuerpo a la versión del binario y el modo de autenticación efectivo. NO SHALL incluir la dirección de escucha, ni la cadena de base de datos, ni el emisor OIDC.
+`GET /api/v1/health` SHALL contestar `200` sin exigir autenticación, con la envoltura común y `data` como objeto **vacío** (`{}`). NO SHALL incluir la versión del binario, ni el modo de autenticación, ni la dirección de escucha, ni la cadena de base de datos, ni el emisor OIDC.
 
-Es lo que consulta el `healthcheck` del contenedor, y un health check que exija sesión no sirve para su propósito; pero es también un endpoint sin autenticar, así que no tiene por qué describir el despliegue a quien lo consulte.
+Es lo que consulta el `healthcheck` del contenedor, y un health check que exija sesión no sirve para su propósito; pero es también un endpoint sin autenticar, así que no tiene por qué describir el despliegue a quien lo consulte. `version` y `auth_mode` permitían *fingerprinting* y selección de vector de ataque, así que se retiraron: el modo se comprueba por comportamiento —`GET /api/v1/auth/session` sin cookie contesta `401` en OIDC y `404` en `Disabled`— y la versión se conoce por el canal autenticado (`data.version` de `/api/v1/auth/session`). NO SHALL existir ningún endpoint público que publique el modo ni la versión.
 
 La ruta NO SHALL declararse con barra final.
 
@@ -17,17 +17,18 @@ La ruta NO SHALL declararse con barra final.
 - **GIVEN** el router de la aplicación
 - **WHEN** se pide `GET /api/v1/health` sin cabecera de sesión
 - **THEN** SHALL contestar `200`
-- **AND** el cuerpo SHALL traer la versión del binario
+- **AND** `data` SHALL ser un objeto JSON vacío
+
+#### Scenario: La salud no publica la versión ni el modo
+- **GIVEN** una configuración en modo `Oidc` y otra en modo `Disabled`
+- **WHEN** se pide `GET /api/v1/health` en cada una
+- **THEN** el cuerpo NO SHALL contener la clave `version`
+- **AND** el cuerpo NO SHALL contener la clave `auth_mode`
 
 #### Scenario: La salud no describe el despliegue
 - **GIVEN** una configuración con una dirección de escucha y una cadena de base de datos propias
 - **WHEN** se pide `GET /api/v1/health`
 - **THEN** el cuerpo NO SHALL contener ni la dirección de escucha ni la cadena de base de datos
-
-#### Scenario: La salud declara el modo de autenticación efectivo
-- **GIVEN** una configuración sin ninguna variable `OIDC_*`
-- **WHEN** se pide `GET /api/v1/health`
-- **THEN** el modo declarado SHALL ser el de desarrollo
 
 #### Scenario: La ruta sin barra final responde
 - **WHEN** se pide `GET /api/v1/health`
