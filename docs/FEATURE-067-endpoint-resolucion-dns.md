@@ -2,7 +2,7 @@
 
 - **Issue:** #182 (cabo abierto de SEC-07 / #163; último remanente de la auditoría #156).
 - **Seguimiento:** #263 — fijar la IP resuelta y cerrar la ventana de DNS rebinding.
-- **Plan:** `plans/PLAN-068.md`.
+- **Plan:** `plans/PLAN-068-COMPLETED.md`.
 - **Change OpenSpec:** `openspec/changes/2026-12-05-endpoint-resolucion-dns/`.
 
 ## Qué es
