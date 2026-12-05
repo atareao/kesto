@@ -1,6 +1,6 @@
 # PLAN-068 — Resolver el nombre del `endpoint` (DNS) en el borde
 
-- **Issue:** #182 — cabo abierto de SEC-07 / #163 (PR #181); último remanente de la auditoría #156.
+- **Issue:** #182 — cabo abierto de SEC-07 / #163 (PR #181); último remanente de la auditoría #156. **Seguimiento del pinning de IP:** #263.
 - **Change OpenSpec:** `openspec/changes/2026-12-05-endpoint-resolucion-dns/`.
 - **Rama:** `feature/endpoint-resolucion-dns`, desde `development`.
 - **Doc de entrega:** `docs/FEATURE-067-endpoint-resolucion-dns.md`.
@@ -37,3 +37,4 @@ Que un `endpoint` cuyo **nombre** resuelve a loopback, enlace local, metadatos o
 - `just check-all` en verde.
 - `rg -n 'NO SHALL resolver el nombre' openspec/specs/` sin resultados tras archivar.
 - Un `endpoint` con nombre que resuelve a `127.0.0.1` contesta `400` en el alta y en la edición.
+- El issue #263 queda abierto con la evidencia del registry y el criterio de cierre.

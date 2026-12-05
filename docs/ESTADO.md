@@ -34,3 +34,10 @@ Orquestador ligero de backups dentro de un contenedor: extrae dumps de MariaDB/P
 - Riesgo **aceptado en `deny.toml`** (entrada `RUSTSEC-2023-0071` en `[advisories].ignore`): el Marvin Attack es de **descifrado** PKCS#1 v1.5 con clave privada y Kesto solo **verifica firmas RS256 con la clave pública** (`src/auth/oidc.rs`); nunca descifra ciphertext controlado por el atacante.
 - Decisión: la alerta #4 se mantiene **abierta a propósito** hasta que opendal suba a reqsign 4.x (o mueva rsa a ≥ 0.10). Se retirará la entrada de `deny.toml` en el mismo PR del bump. Seguimiento: **issue #260**.
 
+## 2026-12-05 — El `endpoint` resuelve el nombre en el borde (#182)
+- `POST` y `PUT /api/v1/repositories` resuelven el nombre del `endpoint` y juzgan **todas** sus direcciones con las mismas reglas que una dirección literal: loopback (salvo permiso), enlace local, metadatos y no especificada. Un nombre que resuelve a `169.254.169.254` o a `127.0.0.1` ya no pasa.
+- La resolución se acota con `tokio::time::timeout` (3 s) y un nombre que no resuelve **no** se rechaza: no hay dirección que juzgar y un corte de DNS no bloquea una edición.
+- El resolvedor entra por `AppState` (`Arc<dyn Resolutor>`): producción usa `lookup_host`, las pruebas un resolvedor falso. La suite deja de consultar el DNS del sistema.
+- `rustic::endpoint` sube a 24 pruebas y `api::repositories` a 35; `just check` en verde con 1047.
+- **Limitación declarada:** la dirección de la conexión no se fija; el DNS rebinding se sigue en **#263**.
+
