@@ -26,4 +26,4 @@
 ## 5. Cierre
 
 - [x] 5.1 Ejecutar `openspec archive 2026-12-05-endpoint-resolucion-dns` y verificar que `openspec/specs/api-resources/spec.md` ya no contiene «NO SHALL resolver el nombre».
-- [ ] 5.2 Abrir el PR `feature/endpoint-resolucion-dns` → `development` y comentar en #182 el resultado con la limitación declarada y el issue de seguimiento.
+- [x] 5.2 Abrir el PR `feature/endpoint-resolucion-dns` → `development` y comentar en #182 el resultado con la limitación declarada y el issue de seguimiento. — PR #264.
