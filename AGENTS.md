@@ -85,7 +85,7 @@ Los tres secretos del §3 —`repositories.secret_access_key`, `repositories.pas
 
 ## Modo de desarrollo (sin OIDC)
 
-Sin ninguna de las tres `OIDC_*` el modo es `Disabled`, y **no basta con `KESTO_MASTER_KEY`**: hace falta el permiso explícito `KESTO_ALLOW_INSECURE=1` y una dirección de escucha de **loopback**, así que ese modo no se publica. `GET /api/v1/health` contesta `auth_mode: "disabled"`. Ese modo **no pone ninguna capa**: la mitad protegida no se monta, todo `/api/v1/*` queda abierto y `/api/v1/auth/*` ni siquiera existe —contesta `404` con la envoltura, **no** `401`—; la única excepción es la gestión de tokens (`/api/v1/tokens*`), que tampoco se monta. Es para desarrollo, no para un despliegue expuesto.
+Sin ninguna de las tres `OIDC_*` el modo es `Disabled`, y **no basta con `KESTO_MASTER_KEY`**: hace falta el permiso explícito `KESTO_ALLOW_INSECURE=1` y una dirección de escucha de **loopback**, así que ese modo no se publica. `GET /api/v1/health` es pública y contesta solo la envoltura con `data` vacío —ni versión ni modo—; el modo se determina **por comportamiento** con `GET /api/v1/auth/session` —`404` en `Disabled`, `401` sin sesión en modo OIDC—. Ese modo **no pone ninguna capa**: la mitad protegida no se monta, todo `/api/v1/*` queda abierto y `/api/v1/auth/*` ni siquiera existe —contesta `404` con la envoltura, **no** `401`—; la única excepción es la gestión de tokens (`/api/v1/tokens*`), que tampoco se monta. Es para desarrollo, no para un despliegue expuesto.
 
 ## Entorno de desarrollo
 
