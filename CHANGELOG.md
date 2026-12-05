@@ -1,4 +1,9 @@
 # Changelog
+## [0.23.2] - 2026-12-05
+
+### Miscellaneous Tasks
+
+- Release v0.23.2
 ## [0.23.1] - 2026-12-05
 
 ### Miscellaneous Tasks
