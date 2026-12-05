@@ -69,6 +69,36 @@ pub struct Target {
     pub created_at: OffsetDateTime,
 }
 
+/// Fila del **listado** de `backup_targets`: los campos no secretos y un booleano.
+///
+/// Es lo que devuelve [`Targets::listar_resumen`], y existe por el mismo motivo que
+/// [`RepositorioListado`](crate::db::entities::RepositorioListado): descifrar cada fila
+/// cuesta una derivación Argon2id que el listado no necesita, porque solo publica **si
+/// hay** contraseña. Este tipo no lleva [`Clave`] ni `SecretString`.
+#[derive(Debug, Clone)]
+pub struct TargetListado {
+    /// UUIDv4 en forma canónica con guiones.
+    pub id: Uuid,
+    /// Nombre del target.
+    pub name: String,
+    /// Tipo de fuente.
+    pub target_type: TipoDeTarget,
+    /// Contenedor del que extraer el volcado; `None` si es un directorio.
+    pub container_name: Option<String>,
+    /// Usuario de la base; `None` si es un directorio.
+    pub db_user: Option<String>,
+    /// Si la columna `db_password` guarda algo. **No** se descifra para saberlo.
+    pub has_db_password: bool,
+    /// Base concreta del volcado; `None` implica volcado de todas.
+    pub db_name: Option<String>,
+    /// Ruta del host; `None` si es una base de datos.
+    pub host_path: Option<String>,
+    /// Ruta del fichero `.db` **dentro** del contenedor; `None` si no es `sqlite`.
+    pub db_path: Option<String>,
+    /// Fecha de alta, en UTC.
+    pub created_at: OffsetDateTime,
+}
+
 /// Los datos de un alta. **Sin `id`**: lo genera la capa de acceso.
 #[derive(Debug, Clone)]
 pub struct AltaDeTarget {
@@ -115,6 +145,17 @@ const SQL_LEER: &str = "SELECT id, name, target_type, container_name, db_user, d
 /// entre dos llamadas seguidas dejaría de ser estable. El `id` es el desempate.
 const SQL_LISTAR: &str = "SELECT id, name, target_type, container_name, db_user, db_password, db_name, \
      host_path, db_path, created_at FROM backup_targets ORDER BY created_at, id";
+
+/// Listado **sin el sobre**: la contraseña se reduce a un sí/no en SQL.
+///
+/// Es la consulta de [`Targets::listar_resumen`], y no trae `db_password` —solo si guarda
+/// algo— para que listar no derive una clave Argon2id por fila. El
+/// `COALESCE(...) <> ''` reproduce la semántica del mapeo con descifrado
+/// (`Some(secreto) && !secreto.expose().is_empty()`): `NULL` y cadena vacía significan
+/// las dos «no hay contraseña», así que no basta `IS NOT NULL`.
+const SQL_LISTAR_RESUMEN: &str = "SELECT id, name, target_type, container_name, db_user, \
+     COALESCE(db_password, '') <> '' AS has_db_password, db_name, host_path, db_path, created_at \
+     FROM backup_targets ORDER BY created_at, id";
 
 /// Alta de un target, devolviendo la fila tal y como quedó.
 ///
@@ -226,6 +267,21 @@ impl Targets {
             .collect()
     }
 
+    /// Lista los targets **sin descifrar** su contraseña.
+    ///
+    /// Es el camino de lectura del listado: el panel solo necesita saber **si hay**
+    /// contraseña, y eso lo contesta SQLite. Descifrar cuesta una derivación Argon2id por
+    /// fila desde `kdf-persisted-salt`, así que el listado no lo hace. Quien necesite el
+    /// claro sigue usando [`listar`](Self::listar).
+    pub async fn listar_resumen(&self) -> Result<Vec<TargetListado>, DbError> {
+        let filas = sqlx::query(SQL_LISTAR_RESUMEN)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(error_de_consulta(SQL_LISTAR_RESUMEN))?;
+
+        filas.iter().map(desde_fila_resumen).collect()
+    }
+
     /// Actualiza la fila **entera** y devuelve si existía.
     ///
     /// **Quien actualice tiene que rellenar `db_password` con el valor leído**: la
@@ -315,6 +371,38 @@ where
             consulta: CONSULTA_MAPEO,
             causa,
         })
+}
+
+/// Mapea una fila del **listado** a [`TargetListado`], sin `Clave` y sin descifrar.
+///
+/// Espera las columnas de [`SQL_LISTAR_RESUMEN`]: `has_db_password` llega ya calculado
+/// por SQLite, así que aquí no se toca ningún sobre.
+fn desde_fila_resumen(fila: &SqliteRow) -> Result<TargetListado, DbError> {
+    Ok(TargetListado {
+        id: identificador_de_fila(fila)?,
+        name: columna(fila, "name")?,
+        target_type: columna(fila, "target_type")?,
+        container_name: columna(fila, "container_name")?,
+        db_user: columna(fila, "db_user")?,
+        has_db_password: columna(fila, "has_db_password")?,
+        db_name: columna(fila, "db_name")?,
+        host_path: columna(fila, "host_path")?,
+        db_path: columna(fila, "db_path")?,
+        created_at: columna(fila, "created_at")?,
+    })
+}
+
+/// Lee el `id` de una fila y lo convierte a `Uuid`, conservando la causa si no lo es.
+///
+/// El identificador viaja como `TEXT` con guiones, así que la conversión es del mapeo y
+/// no de `sqlx`. Su error no es un `sqlx::Error`, y envolverlo en `sqlx::Error::Decode`
+/// es lo que lo hace viajar por `DbError::Consulta` con la causa intacta.
+fn identificador_de_fila(fila: &SqliteRow) -> Result<Uuid, DbError> {
+    let id = columna::<String>(fila, "id")?;
+    Uuid::parse_str(&id).map_err(|causa| DbError::Consulta {
+        consulta: CONSULTA_MAPEO,
+        causa: sqlx::Error::Decode(Box::new(causa)),
+    })
 }
 
 /// Mapea una fila de `backup_targets` a la entidad, **descifrando** su secreto si lo
@@ -962,6 +1050,82 @@ mod tests {
         assert!(
             matches!(error, DbError::SecretoVacio { campo } if campo == "db_password"),
             "el fallo debe nombrar el campo vacío: {error}"
+        );
+    }
+
+    /// El listado **sin descifrado** calcula `has_db_password` en SQL y no abre el sobre.
+    ///
+    /// Es la mitad de disponibilidad de `kdf-persisted-salt` para esta tabla: una fila con
+    /// un sobre **corrupto** se resume sin fallar, y el booleano conserva la semántica del
+    /// mapeo —`Some(secreto)` no vacío es `true`; `NULL` y cadena vacía son `false`—. Se
+    /// afirma además que [`Targets::listar`] **sí** falla con ese sobre, para que se vea
+    /// que el dato está roto y que el camino nuevo es el que no lo toca.
+    #[tokio::test]
+    async fn el_listado_resumen_no_descifra_y_calcula_el_booleano() {
+        let (_directorio, pool, targets) = capa().await;
+
+        let con_sobre_corrupto = uuid::Uuid::new_v4();
+        let con_nulo = uuid::Uuid::new_v4();
+        let con_vacio = uuid::Uuid::new_v4();
+
+        // Las tres filas llevan el `target_type` que acepta el `CHECK` de la migración,
+        // incluida `sqlite`; el `db_password` es lo único que cambia.
+        for (id, nombre, db_password) in [
+            (
+                con_sobre_corrupto,
+                "target-resumen-con",
+                Some("v2:no-es-base64:no-es-base64:no-es-base64"),
+            ),
+            (con_nulo, "target-resumen-nulo", None),
+            (con_vacio, "target-resumen-vacio", Some("")),
+        ] {
+            sqlx::query(
+                "INSERT INTO backup_targets (id, name, target_type, container_name, db_user, \
+                 db_password, db_name) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )
+            .bind(id.hyphenated().to_string())
+            .bind(nombre)
+            .bind("mariadb")
+            .bind("contenedor-de-pruebas")
+            .bind("usuario-de-pruebas")
+            .bind(db_password)
+            .bind("base-de-pruebas")
+            .execute(&pool)
+            .await
+            .expect("la inserción directa no puede fallar");
+        }
+
+        // El sobre corrupto **está roto**: el camino que descifra falla con él.
+        assert!(
+            targets.listar().await.is_err(),
+            "el sobre corrupto tendría que romper el listado que descifra"
+        );
+
+        let filas = targets
+            .listar_resumen()
+            .await
+            .expect("el listado sin descifrado no puede fallar por un sobre corrupto");
+
+        assert_eq!(filas.len(), 3, "el resumen tiene que traer las tres filas");
+
+        let buscar = |id: uuid::Uuid| {
+            filas
+                .iter()
+                .find(|fila| fila.id == id)
+                .expect("la fila tiene que estar en el resumen")
+        };
+
+        assert!(
+            buscar(con_sobre_corrupto).has_db_password,
+            "una columna con valor guardado tiene que decir que hay contraseña"
+        );
+        assert!(
+            !buscar(con_nulo).has_db_password,
+            "`NULL` significa «no hay contraseña»"
+        );
+        assert!(
+            !buscar(con_vacio).has_db_password,
+            "la cadena vacía significa «no hay contraseña», no una contraseña vacía"
         );
     }
 }

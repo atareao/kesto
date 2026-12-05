@@ -41,6 +41,18 @@
 - `KESTO_MOTOR_SOCKET` y `KESTO_API_UID` son el canal y la credencial del par entre los dos procesos: la API solo conoce el socket IPC —nunca `DOCKER_HOST`— y el motor solo abre el socket del daemon. El `compose` declara la misma ruta en ambos servicios sobre `kesto_ipc` y fija `KESTO_API_UID` al UID con que corre `kesto`; sin UID, o con un UID no numérico, el motor no arranca, porque no tiene forma de identificar a su par. En modo `Disabled` la gestión de la API queda abierta, pero ese modo no se publica: exige permiso explícito y loopback.
 - ⚠️ El `compose` del §8 y el `compose.yaml` del repositorio **exigen** `KESTO_MASTER_KEY`, las cuatro `OIDC_*` y `KESTO_SECRET` con la forma `${VAR:?}`: un `.env` al que le falte cualquiera de ellas **no levanta el servicio, sin crear el contenedor**. Es lo que impide que un despliegue que pierde sus `OIDC_*` arranque `Disabled` —sin capa de autenticación y con todo `/api/v1/*` abierto en el 8080—: la plantilla no puede degradar a ese modo, que exige permiso explícito y loopback, así que `BIND_ADDRESS=0.0.0.0:8080` solo es legítimo con proveedor.
 
+### Rotación de `KESTO_MASTER_KEY`
+
+`KESTO_MASTER_KEY` es la raíz del cifrado en reposo: de ella se derivan, con **Argon2id** (m=19456 KiB, t=2, p=1) y una sal de 16 bytes **por valor**, las claves que cifran los tres secretos del §3 en el sobre `v2:<sal>:<nonce>:<cifrado>`. **Rotarla deja ilegibles los secretos ya guardados** —tanto los `v2:` como los `v1:` legacy— porque no hay una clave de datos envuelta por una clave rotable. La rotación es una **operación con plan**, no un cambio de variable:
+
+1. Arrancar el proceso con la maestra **nueva** y conservar la vieja en el entorno del operador, nunca en la base.
+2. Leer cada fila con la maestra vieja y reescribirla con la nueva: `descifrar` acepta `v1:` y `v2:`, y `cifrar` produce siempre un sobre `v2:`.
+3. Cuando no quede ninguna fila sin re-cifrar, retirar la maestra vieja.
+
+Un secreto leído con la maestra equivocada falla con un error de autenticación, **no** con un mensaje que nombre la rotación: el AEAD no distingue «clave equivocada» de «dato manipulado», y no debe hacerlo. Si el servicio deja de descifrar después de cambiar la variable, la causa es la rotación, no la base.
+
+Argon2id encarece la fuerza bruta de una frase recordable varios órdenes de magnitud respecto a HKDF-SHA256, pero **no** sustituye a una maestra de entropía alta: sigue exigiendo un mínimo de **32 caracteres** y, en la práctica, un generador aleatorio.
+
 > ⚠️ **Nota de actualización (endurecimiento del arranque).** Un despliegue que ya esté en marcha con una `KESTO_MASTER_KEY` —o, en modo OIDC, un `KESTO_SECRET`— de menos de 32 caracteres **dejará de arrancar** al actualizarse: la variable pasa de aviso a puerta de arranque. La reparación es poner una credencial de 32 caracteres o más. Ojo con cuál se toca: **rotar la clave maestra deja ilegibles los secretos ya guardados** (los tres del §3), así que no es un cambio de variable sino una operación con plan —hay que volver a dar de alta esos secretos—; rotar `KESTO_SECRET`, en cambio, solo invalida las sesiones vivas.
 
 > ⚠️ **Aviso de actualización (confinamiento de la frontera «operador → motor», issues #160, #161 y #162).** Tres campos de un target dejan de aceptar lo que aceptaban: la frontera pasa de comprobar solo su **forma** a comprobar su **alcance**. Son **cambios incompatibles** y **no se migran las filas**: el motor rechaza la fila **al usarla**, nombrando el campo, y la copia o la restauración deja de hacerse en vez de hacerse mal. Lo que deja de funcionar y su reparación:

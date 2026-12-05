@@ -80,6 +80,12 @@ impl<'de> Deserialize<'de> for SecretString {
     }
 }
 
+impl zeroize::Zeroize for SecretString {
+    fn zeroize(&mut self) {
+        self.inner.zeroize();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::SecretString;
