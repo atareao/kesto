@@ -20,6 +20,10 @@
 - SEC-19 token pagination (Closes #168)
 - *(crypto)* Sobre `v2:` con Argon2id y sal persistida por valor
 
+### Miscellaneous Tasks
+
+- Release v0.23.0
+
 ### Performance
 
 - *(api)* Los listados calculan `has_*` en SQL y no descifran
