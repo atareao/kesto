@@ -549,7 +549,7 @@ pub async fn listado(
     ))
 }
 
-/// Juzga el `endpoint` de un cuerpo contra la regla del módulo puro.
+/// Juzga el `endpoint` de un cuerpo contra la regla del módulo de `endpoint`.
 ///
 /// Es la **única** puerta del borde para esta regla: el alta y la edición la llaman aquí y nadie
 /// más decide qué `endpoint` vale, así que las dos rutas no pueden discrepar. El motivo se
@@ -559,8 +559,17 @@ pub async fn listado(
 /// El permiso entra por parámetro y sale de la configuración, no de la petición: es una decisión
 /// del operador sobre el despliegue, no un campo del cuerpo, y por eso un cliente no puede
 /// concedérselo a sí mismo.
-fn endpoint_admisible(endpoint: &str, permitir_inseguro: bool) -> Result<(), AppError> {
-    crate::rustic::endpoint::validar(endpoint, permitir_inseguro)
+///
+/// El resolvedor entra **por parámetro** —el del estado— y no se toma aquí del sistema: el nombre
+/// se resuelve en el borde con el resolvedor del proceso, y las pruebas inyectan uno que no
+/// consulta la red.
+async fn endpoint_admisible(
+    endpoint: &str,
+    permitir_inseguro: bool,
+    resolutor: &dyn crate::rustic::endpoint::Resolutor,
+) -> Result<(), AppError> {
+    crate::rustic::endpoint::validar_resuelto(endpoint, permitir_inseguro, resolutor)
+        .await
         .map_err(|error| AppError::InvalidInput(error.to_string()))
 }
 
@@ -726,7 +735,12 @@ pub async fn alta(
     // base ni al motor. Se juzga el valor **recortado**, que es el que se va a guardar. Los dos
     // secretos se comprueban antes porque ése es el orden que el alta ya tenía y el que sus
     // mensajes tienen probado.
-    endpoint_admisible(&campos.endpoint, state.config.allow_insecure_endpoint)?;
+    endpoint_admisible(
+        &campos.endpoint,
+        state.config.allow_insecure_endpoint,
+        state.resolutor.as_ref(),
+    )
+    .await?;
 
     // La fila, montada y **sin escribir**: es el valor con el que se arma el acceso y el que se
     // guardará si el destino contesta bien. Montarla aquí no adelanta nada de lo que el orden evita,
@@ -837,7 +851,12 @@ pub async fn actualizar(
     // puerta de atrás del `POST` —bastaría dar de alta un `endpoint` admisible y editarlo después
     // por el que no lo es—. El `404` de la fila ausente se decide antes, igual que antes de este
     // change: la validación no cambia qué desenlace tiene una fila que no está.
-    endpoint_admisible(&campos.endpoint, state.config.allow_insecure_endpoint)?;
+    endpoint_admisible(
+        &campos.endpoint,
+        state.config.allow_insecure_endpoint,
+        state.resolutor.as_ref(),
+    )
+    .await?;
 
     let fila = Repositorio {
         id: actual.id,
@@ -1038,6 +1057,7 @@ pub async fn comprobar_salud_de_todos(
 
 #[cfg(test)]
 mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1048,14 +1068,16 @@ mod tests {
     use uuid::Uuid;
 
     use crate::api::api_router;
-    use crate::db::entities::SaludDeRepositorio;
+    use crate::db::entities::{AltaDeRepositorio, SaludDeRepositorio};
     use crate::rustic::{Acceso, BarrasDelMotor, LoQueContestaElDestino};
+    use crate::secret::SecretString;
     use crate::state::EstadoDeBase;
     use crate::test_support::{
-        OTRA_PASSPHRASE_DE_PRUEBA, PASSPHRASE_DE_PRUEBA, abrir_local, base_con_clave, body_json,
-        body_text, capturar_log, config_con_dsn, config_con_dsn_y_endpoint_inseguro, delete,
-        destino_local_de_prueba, directorio_de_prueba, endpoint_de_prueba, estado_de_prueba,
-        estado_de_prueba_con_comprobador, estado_desarrollo, get, post, post_crudo, post_json,
+        OTRA_PASSPHRASE_DE_PRUEBA, PASSPHRASE_DE_PRUEBA, ResolvedorDePrueba, abrir_local,
+        base_con_clave, body_json, body_text, capturar_log, config_con_dsn,
+        config_con_dsn_y_endpoint_inseguro, delete, destino_local_de_prueba, directorio_de_prueba,
+        endpoint_de_prueba, estado_de_prueba, estado_de_prueba_con_comprobador,
+        estado_de_prueba_con_resolutor, estado_desarrollo, get, post, post_crudo, post_json,
         put_json, ruta_del_endpoint, sembrar_snapshots,
     };
 
@@ -3932,6 +3954,205 @@ mod tests {
         assert_eq!(
             items[0]["has_passphrase"], true,
             "la fila guarda un valor, así que hay passphrase: {cuerpo}"
+        );
+    }
+
+    /// Un resolvedor que contesta siempre lo mismo, sin consultar la red.
+    struct ResolvedorFijo(Option<Vec<IpAddr>>);
+
+    impl crate::rustic::endpoint::Resolutor for ResolvedorFijo {
+        fn resolver(
+            &self,
+            _n: &str,
+            _p: u16,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<IpAddr>>> + Send + '_>>
+        {
+            let valor = self.0.clone();
+            Box::pin(async move { valor })
+        }
+    }
+
+    #[tokio::test]
+    async fn endpoint_admisible_rechaza_un_nombre_que_resuelve_a_loopback() {
+        let error = super::endpoint_admisible(
+            "https://almacen.example.test:9000",
+            false,
+            &ResolvedorFijo(Some(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])),
+        )
+        .await
+        .expect_err("un nombre que resuelve al loopback tiene que rechazarse");
+
+        let crate::error::AppError::InvalidInput(mensaje) = error else {
+            panic!("el rechazo tiene que ser un `InvalidInput`, no {error:?}");
+        };
+
+        assert!(
+            mensaje.contains("endpoint"),
+            "el mensaje tiene que nombrar el campo: {mensaje}"
+        );
+        assert!(
+            !mensaje.contains("almacen.example.test"),
+            "el mensaje no puede repetir el nombre recibido: {mensaje}"
+        );
+        assert!(
+            !mensaje.contains("127.0.0.1"),
+            "el mensaje no puede repetir la dirección resuelta: {mensaje}"
+        );
+    }
+
+    #[tokio::test]
+    async fn endpoint_admisible_admite_un_nombre_que_resuelve_a_una_direccion_privada() {
+        assert!(
+            super::endpoint_admisible(
+                "https://almacen.example.test:9000",
+                false,
+                &ResolvedorFijo(Some(vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))])),
+            )
+            .await
+            .is_ok(),
+            "una dirección privada es el caso del S3 autoalojado y se admite"
+        );
+    }
+
+    /// El alta juzga el nombre resuelto: un `almacen.example.test` que resuelve al loopback es un
+    /// `400` y no deja fila.
+    ///
+    /// Demuestra que el `.await?` del borde está puesto: si alguien quitara la espera —o dejara de
+    /// pasar el resolvedor del estado—, la petición llegaría al alta y el desenlace dejaría de ser
+    /// este `400`.
+    #[tokio::test]
+    async fn el_alta_rechaza_un_endpoint_cuyo_nombre_resuelve_a_loopback() {
+        let (directorio, pool, clave) = base_con_clave().await;
+
+        let estado = estado_de_prueba_con_resolutor(
+            config_con_dsn(&directorio.dsn()),
+            EstadoDeBase::nuevo(pool.clone(), clave),
+            Arc::new(ResolvedorDePrueba::que_resuelve(&[(
+                "almacen.example.test",
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            )])),
+        );
+
+        let respuesta = post_json(
+            api_router(estado),
+            "/api/v1/repositories",
+            &cuerpo_contra(
+                "repo-resuelve-loopback",
+                "https://almacen.example.test",
+                PASSPHRASE_DE_PRUEBA,
+            ),
+        )
+        .await;
+
+        let status = respuesta.status();
+        let texto = body_text(respuesta).await;
+
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "un nombre que resuelve al loopback sin permiso es una petición mal formada: contestó \
+             {status} con {texto}"
+        );
+        assert!(
+            texto.contains("endpoint"),
+            "el 400 tiene que nombrar el campo: {texto}"
+        );
+        assert!(
+            !texto.contains("almacen.example.test"),
+            "el 400 no puede repetir el nombre recibido: {texto}"
+        );
+        assert!(
+            !texto.contains("127.0.0.1"),
+            "el 400 no puede repetir la dirección resuelta: {texto}"
+        );
+        assert_eq!(
+            filas_de_repositorios(&pool).await,
+            0,
+            "un alta rechazada no puede dejar fila"
+        );
+    }
+
+    /// La edición juzga el nombre resuelto y no toca la fila: el `PUT` con un nombre que resuelve
+    /// al loopback es un `400` y la fila conserva su `endpoint`.
+    ///
+    /// La fila se siembra por la capa de acceso con un `endpoint` **literal** admisible, para que la
+    /// única razón del rechazo sea la resolución del nombre.
+    #[tokio::test]
+    async fn la_edicion_rechaza_un_endpoint_cuyo_nombre_resuelve_a_loopback() {
+        const ENDPOINT_ADMISIBLE: &str = "https://192.168.1.10:9000";
+
+        let (directorio, pool, clave) = base_con_clave().await;
+
+        let db = EstadoDeBase::nuevo(pool.clone(), clave);
+
+        let fila = db
+            .repositorios
+            .alta(AltaDeRepositorio {
+                name: "repo-edicion-resuelve".to_owned(),
+                endpoint: ENDPOINT_ADMISIBLE.to_owned(),
+                bucket: "cubo-edicion-resuelve".to_owned(),
+                region: "eu-west-1".to_owned(),
+                access_key_id: "AKIAIOSFODNN7EXAMPLE".to_owned(),
+                secret_access_key: SecretString::new(
+                    "AKIAIOSFODNN7EXAMPLE-secreto-de-edicion".to_owned(),
+                ),
+                passphrase: SecretString::new(PASSPHRASE_DE_PRUEBA.to_owned()),
+            })
+            .await
+            .expect("la siembra de la fila no puede fallar");
+
+        let estado = estado_de_prueba_con_resolutor(
+            config_con_dsn(&directorio.dsn()),
+            db,
+            Arc::new(ResolvedorDePrueba::que_resuelve(&[(
+                "almacen.example.test",
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            )])),
+        );
+
+        let respuesta = put_json(
+            api_router(estado),
+            &format!("/api/v1/repositories/{}", fila.id.hyphenated()),
+            &cuerpo_contra(
+                "repo-edicion-resuelve",
+                "https://almacen.example.test",
+                PASSPHRASE_DE_PRUEBA,
+            ),
+        )
+        .await;
+
+        let status = respuesta.status();
+        let texto = body_text(respuesta).await;
+
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "un nombre que resuelve al loopback sin permiso es una petición mal formada: contestó \
+             {status} con {texto}"
+        );
+        assert!(
+            texto.contains("endpoint"),
+            "el 400 tiene que nombrar el campo: {texto}"
+        );
+        assert!(
+            !texto.contains("almacen.example.test"),
+            "el 400 no puede repetir el nombre recibido: {texto}"
+        );
+        assert!(
+            !texto.contains("127.0.0.1"),
+            "el 400 no puede repetir la dirección resuelta: {texto}"
+        );
+
+        let endpoint: String =
+            sqlx::query_scalar("SELECT endpoint FROM repositories WHERE id = ?1")
+                .bind(fila.id.hyphenated().to_string())
+                .fetch_one(&pool)
+                .await
+                .expect("la fila tiene que seguir en el fichero de la base");
+
+        assert_eq!(
+            endpoint, ENDPOINT_ADMISIBLE,
+            "un PUT rechazado no puede haber cambiado el endpoint de la fila"
         );
     }
 }
