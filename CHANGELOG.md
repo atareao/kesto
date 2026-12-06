@@ -1,4 +1,15 @@
 # Changelog
+## [0.24.1] - 2026-12-06
+
+### Documentation
+
+- *(openspec)* Archivar el change del advisory curve25519
+- *(openspec)* Fusionar SEC-19/20/21 en las specs canónicas y cerrar el change
+- /health ya no publica el modo de autenticación
+
+### Miscellaneous Tasks
+
+- *(openspec)* Aparcar el change de arm64 hasta #129
 ## [0.24.0] - 2026-12-05
 
 ### Documentation
@@ -15,6 +26,7 @@
 ### Miscellaneous Tasks
 
 - *(plans)* Dar por cerrado PLAN-068 tras la entrega de #182
+- Release v0.24.0
 ## [0.23.5] - 2026-12-05
 
 ### Documentation
