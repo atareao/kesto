@@ -121,8 +121,9 @@ use rustic_core::repofile::{Node, NodeType, SnapshotFile, SnapshotId};
 use rustic_core::{
     BackupOptions, ConfigOptions, Credentials, Excludes, FileType, IndexedIdsStatus, KeyOptions,
     LocalDestination, LocalSource, LocalSourceFilterOptions, LocalSourceSaveOptions, LsOptions,
-    ParentOptions, ReadBackend, ReadSource, ReadSourceOpen, Repository, RepositoryBackends,
-    RepositoryOptions, RestoreOptions, SnapshotOptions, WriteBackend, jiff::Zoned,
+    ParentOptions, PruneOptions, ReadBackend, ReadSource, ReadSourceOpen, Repository,
+    RepositoryBackends, RepositoryOptions, RestoreOptions, SnapshotOptions, WriteBackend,
+    jiff::Zoned,
 };
 use time::OffsetDateTime;
 
@@ -1828,6 +1829,33 @@ pub enum LoQueContestaElDestino {
     AbreYLista,
 }
 
+/// Lo que contesta el destino cuando se le pregunta por los **bytes únicos** de su repositorio.
+///
+/// Es el par de la lectura de salud ([`LoQueContestaElDestino`]) para la métrica del espacio, y
+/// de nuevo son **dos** desenlaces y no los tres de [`PuestaEnMarcha`] por la misma razón: aquí
+/// no hay `.init()`, así que «no había repositorio» no se arregla creando uno —se dice y se deja
+/// el destino como estaba—. Y el tercer desenlace de la puesta en marcha, «existía y no abre»,
+/// tampoco es un valor de este tipo: es un fallo, y viaja como [`Error::PassphraseNoAbre`].
+///
+/// Quien consuma la métrica trata «sin repositorio» como **cero bytes únicos**, y no como un
+/// fallo: un repositorio recién dado de alta, sin copias todavía, muestra un cero honesto en vez
+/// de convertirse en un error por arte de una lectura. Que una passphrase no abra o que el
+/// destino no conteste **sigue** siendo un fallo, no un cero: sustituirlo por una cifra sería
+/// inventar un número donde hay un problema.
+///
+/// **No es la cifra servida.** Lo que viaja por el cable es el número (`unique_bytes`), y quien
+/// decide la traducción de estos hechos al vocabulario del cable es el motor, igual que con la
+/// salud.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LosBytesUnicosDelDestino {
+    /// El destino responde y **no tiene** repositorio todavía. No se ha creado ninguno.
+    SinRepositorio,
+    /// El destino responde, el repositorio abre con su passphrase, y el plan de purga —calculado
+    /// con las opciones por defecto y **sin ejecutar**— dice que el contenido en uso ocupa estos
+    /// bytes.
+    BytesUnicos(u64),
+}
+
 /// Comprueba la salud de un repositorio **sin inicializarlo** y dice qué contestó el destino.
 ///
 /// Es la operación que el panel pide a demanda, y su contrato entero cabe en una frase: **mira el
@@ -2001,6 +2029,200 @@ fn medir_la_salud(
     Ok(LoQueContestaElDestino::AbreYLista)
 }
 
+/// Mide los **bytes únicos** de un repositorio **sin inicializarlo** y dice qué contestó el destino.
+///
+/// Es la lectura gemela de [`salud_del_repositorio`] para la métrica del espacio, y su contrato
+/// cabe en la misma frase: **mira el destino, no lo cambia**. Por eso **no** pasa por
+/// [`Repositorio::poner_en_marcha`], que cuando el destino no tiene configuración lo
+/// **inicializa** —crearía un repositorio vacío donde no lo hay, efecto que el listado de
+/// instantáneas sí hereda a propósito y esta lectura no—; aquí se pregunta por la configuración
+/// y, si no está, se devuelve [`LosBytesUnicosDelDestino::SinRepositorio`] dejando el destino
+/// intacto.
+///
+/// # La cifra, y de dónde sale
+///
+/// Se calcula con la misma estadística de la que la retención ya lee su parte:
+/// `prune_plan(&PruneOptions::default())` y de su `stats.size_sum()` el campo **`used`** —el
+/// tamaño empaquetado, ya comprimido y cifrado, del contenido referenciado por las instantáneas
+/// del repositorio—. El plan **no se ejecuta**: calcularlo es una lectura —medido con el destino
+/// en solo lectura— y [`Repositorio::aplicar_retencion`](Repositorio::aplicar_retencion) es quien
+/// lo ejecuta, con su propia copia del plan.
+///
+/// La cifra es de **paquete** y puede quedarse **corta** respecto al cubo real: los blobs
+/// huérfanos pendientes de purga no cuentan en `used`. Es un desfase a la baja y transitorio —la
+/// retención de este motor purga al aplicar cada copia, así que los huérfanos vivos son los de la
+/// ventana de `keep_delete`—, y es la misma convención del informe de retención, que declara «lo
+/// protegido» leyendo el otro campo de la misma suma (`remove`).
+///
+/// La deduplicación es **per-repositorio** y la métrica no se cruza: se calcula contra el
+/// repositorio que abre **esta** passphrase, con su packing. Dos filas que compartan bucket —o
+/// incluso credenciales— no se compensan entre sí, porque cada repositorio empaqueta lo suyo.
+///
+/// # El tope del destino
+///
+/// Igual que la comprobación de salud, la lectura corre bajo [`con_tope`] con
+/// [`TOPE_DEL_DESTINO`]: un destino que acepta la conexión y no contesta se abandona en diez
+/// segundos en vez de dejar al panel esperando sin fin, y un tope agotado llega como
+/// [`Error::DestinoNoAlcanzable`], el mismo error tipado que un destino que rechaza. Es el tope
+/// que el plazo declarado de la fachada del motor cumple: el mismo valor que acota las demás
+/// lecturas del destino.
+///
+/// # Errors
+///
+/// Los cuatro de [`salud_del_repositorio`], que son los mismos hechos con otro desenlace bueno:
+///
+/// - [`Error::AccesoInvalido`] — la fila no describe un destino utilizable. Se decide antes de
+///   hablar con nadie.
+/// - [`Error::DestinoNoAlcanzable`] — el destino no contesta, lo rechaza, no se puede preparar, o
+///   agota el tope.
+/// - [`Error::PassphraseNoAbre`] — hay configuración y ninguna clave del repositorio se deja abrir
+///   con la passphrase de la fila.
+/// - [`Error::ListadoFallido`] — el repositorio abre pero su contenido no se deja leer hasta el
+///   plan: el índice, las instantáneas o el cálculo mismo.
+///
+/// # ⚠️ La biblioteca entra en pánico si se la llama desde dentro de un runtime
+///
+/// La misma advertencia que [`Repositorio::poner_en_marcha`]: con el backend de S3 la biblioteca
+/// construye su **propio** runtime. Aquí la llamada que habla con el destino es la del hilo de
+/// [`con_tope`], así que por **este** camino el pánico no ocurre; lo que **sí** puede entrar en
+/// pánico es [`backends_de_s3`]... que no llama a la biblioteca, solo construye el operador. Quien
+/// llama a esto es el motor, que de todos modos saca el trabajo del runtime antes de llegar aquí.
+///
+/// [`Repositorio::aplicar_retencion`]: Repositorio::aplicar_retencion
+pub fn bytes_unicos_del_repositorio(
+    acceso: &Acceso,
+    barras: BarrasDelMotor,
+) -> Result<LosBytesUnicosDelDestino, Error> {
+    // Construir el backend no habla con el destino —es lo que hace `OpenDALBackend::new`, sin
+    // red—, así que se queda fuera del tope y el acceso no tiene que cruzar al hilo.
+    let backends = backends_de_s3(acceso)?;
+    let destino = acceso.nombre_del_destino();
+    let destino_del_hilo = destino.clone();
+    let credenciales = Credentials::Password(acceso.passphrase.expose().to_owned());
+
+    con_tope(&destino, TOPE_DEL_DESTINO, move || {
+        medir_los_bytes(credenciales, destino_del_hilo, backends, barras)
+    })
+}
+
+/// El mismo camino de [`bytes_unicos_del_repositorio`] con unos backends **ya construidos** y sin
+/// tope.
+///
+/// Es el gancho de las pruebas —gemelo de [`salud_del_repositorio_con`]—: el motor inyecta una
+/// función que lo llama para medir un repositorio **local** sin red ni credenciales. El tope de
+/// producción lo pone [`bytes_unicos_del_repositorio`], que es la boca que habla con S3; un
+/// destino local contesta en el acto y el tope aquí sería un margen sobre algo que no es el
+/// problema, por la misma razón que en [`poner_en_marcha_con`].
+///
+/// **`pub(crate)` y solo en las pruebas** (`#[cfg(test)]`): no es un modo de funcionamiento, es un
+/// punto de inyección. En un binario de producción nadie lo usa.
+///
+/// # Errors
+///
+/// Las mismas que [`bytes_unicos_del_repositorio`] salvo el tope.
+#[cfg(test)]
+pub(crate) fn bytes_unicos_del_repositorio_con(
+    acceso: &Acceso,
+    backends: RepositoryBackends,
+    barras: BarrasDelMotor,
+) -> Result<LosBytesUnicosDelDestino, Error> {
+    acceso.validar()?;
+
+    medir_los_bytes(
+        Credentials::Password(acceso.passphrase.expose().to_owned()),
+        acceso.nombre_del_destino(),
+        backends,
+        barras,
+    )
+}
+
+/// Pregunta al destino por la configuración, abre el repositorio si la hay y calcula sus bytes
+/// únicos.
+///
+/// Es el cuerpo de [`bytes_unicos_del_repositorio`] con lo que hace falta para trabajar suelto en
+/// un hilo: las credenciales ya construidas y el nombre del destino, en vez del [`Acceso`]
+/// prestado. Existe por el tope, como [`abrir_con`].
+///
+/// Lo que **no** hace, y es la diferencia con [`abrir_con`]: **no inicializa** cuando no hay
+/// configuración. Ahí está la mitad de «de solo lectura» que este camino tiene y el de la puesta
+/// en marcha no.
+///
+/// # Errors
+///
+/// Los cuatro de [`bytes_unicos_del_repositorio`].
+fn medir_los_bytes(
+    credenciales: Credentials,
+    destino: String,
+    backends: RepositoryBackends,
+    barras: BarrasDelMotor,
+) -> Result<LosBytesUnicosDelDestino, Error> {
+    let fallo_del_destino = |error: Box<rustic_core::RusticError>| Error::DestinoNoAlcanzable {
+        destino: destino.clone(),
+        motivo: error.display_log(),
+    };
+
+    // La copia del backend **antes** de entregárselo al repositorio: es lo único que queda para
+    // preguntarle al destino, porque `RepositoryBackends` se consume.
+    let configuracion = backends.repository();
+    let repositorio =
+        Repository::new_with_progress(&RepositoryOptions::default(), &backends, barras)
+            .map_err(fallo_del_destino)?;
+
+    // ¿Hay configuración? Se pregunta **sin inicializar**: `.init()` crearía un repositorio donde
+    // no lo hay, que es justo lo que una lectura de métrica no puede hacer.
+    if configuracion
+        .list(FileType::Config)
+        .map_err(fallo_del_destino)?
+        .is_empty()
+    {
+        return Ok(LosBytesUnicosDelDestino::SinRepositorio);
+    }
+
+    // Hay configuración: se abre con la passphrase de la fila. Un fallo que la biblioteca señala
+    // como «password incorrecta» —el código C002, el mismo que distingue [`abrir_con`]— es una
+    // passphrase que no abre; cualquier otro fallo de apertura es un fallo del destino.
+    let abierto = repositorio.open(&credenciales).map_err(|error| {
+        if error.is_incorrect_password() {
+            Error::PassphraseNoAbre {
+                destino: destino.clone(),
+                motivo: error.display_log(),
+            }
+        } else {
+            Error::DestinoNoAlcanzable {
+                destino: destino.clone(),
+                motivo: error.display_log(),
+            }
+        }
+    })?;
+
+    // A partir de aquí el repositorio abre: lo que falle es su **lectura** —el índice o el plan—,
+    // y eso es un destino alcanzable pero inutilizable, no uno inalcanzable. Se marca como fallo
+    // del listado —el vocabulario que ya distingue «no se alcanza» de «no se deja leer»—, que es
+    // el mismo que usa [`medir_la_salud`].
+    let fallo_de_la_lectura = |error: Box<rustic_core::RusticError>| Error::ListadoFallido {
+        destino: destino.clone(),
+        motivo: error.display_log(),
+    };
+
+    let indexado = abierto.to_indexed_ids().map_err(fallo_de_la_lectura)?;
+
+    // La cifra, con la misma estadística que lee la retención del plan de purga, y el plan
+    // **sin ejecutar**: se calcula, se lee y se suelta. `prune` lo toma por valor —no se puede
+    // purgar sin haberlo calculado—, así que aquí, donde no hay purga, el plan se queda sin
+    // consumir y el destino sin escribir.
+    let plan = indexado
+        .prune_plan(&PruneOptions::default())
+        .map_err(fallo_de_la_lectura)?;
+
+    // `size_sum()` suma los cuatro tipos de blob en un solo `SizeStats`, y su campo `used` es
+    // el contenido **en uso**: lo protegido, y no lo que la purga reclamaría —ese es `remove`,
+    // el que lee la retención—. Se lee **antes** de soltar el plan: después, la cifra ya no
+    // estaría.
+    let bytes = plan.stats.size_sum().used;
+
+    Ok(LosBytesUnicosDelDestino::BytesUnicos(bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -2015,16 +2237,18 @@ mod tests {
     use crate::test_support::{
         AJENA_CONTENIDO, CLAVE_SECRETA_DE_PRUEBA, DirectorioDePrueba, ETIQUETA_AJENA,
         ETIQUETA_SEMBRADA, OTRA_PASSPHRASE_DE_PRUEBA, PASSPHRASE_DE_PRUEBA, SEMILLA_CONTENIDO,
-        acceso_local, backends_locales, barras_mudas, destino_de_s3_que_rechaza,
-        destino_de_s3_que_se_traga_la_peticion, directorio_de_prueba, nodo_del_snapshot,
-        sembrar_snapshot_ajeno, sembrar_snapshots, snapshot_guardado, volcado_guardado,
+        SoloLectura, abrir_local, acceso_local, backends_locales, barras_mudas,
+        destino_de_s3_que_rechaza, destino_de_s3_que_se_traga_la_peticion, directorio_de_prueba,
+        nodo_del_snapshot, sembrar_snapshot_ajeno, sembrar_snapshots,
+        sembrar_snapshots_con_contenido, snapshot_guardado, volcado_guardado,
     };
 
     use super::{
         Acceso, Copia, CopiaHecha, ESQUEMA_DE_S3, Error, LoQueContestaElDestino,
-        PREFIJO_DE_MANIFEST, PuestaEnMarcha, Repositorio, TOPE_DEL_DESTINO, backends_de_s3,
-        con_tope, opciones_de_s3, poner_en_marcha_con, salud_del_repositorio,
-        salud_del_repositorio_con,
+        LosBytesUnicosDelDestino, PREFIJO_DE_MANIFEST, PuestaEnMarcha, Repositorio,
+        TOPE_DEL_DESTINO, backends_de_s3, bytes_unicos_del_repositorio,
+        bytes_unicos_del_repositorio_con, con_tope, opciones_de_s3, poner_en_marcha_con,
+        salud_del_repositorio, salud_del_repositorio_con,
     };
 
     /// El plazo de inactividad de los túneles de prueba.
@@ -4814,6 +5038,337 @@ mod tests {
         assert!(
             !motivo.contains(CLAVE_SECRETA_DE_PRUEBA) && !motivo.contains(PASSPHRASE_DE_PRUEBA),
             "el motivo del tope publica un secreto: {motivo}"
+        );
+    }
+
+    // ── La lectura de los bytes únicos ──────────────────────────────────────
+    //
+    // Cubre `repository`, requisito «Los bytes únicos del repositorio se miden con una lectura
+    // que no inicializa el destino». El gancho de pruebas es el gemelo del de la comprobación
+    // de salud: backends locales y sin tope, porque un destino local contesta en el acto.
+
+    /// La cifra es el contenido **deduplicado** referenciado, no la suma lógica.
+    ///
+    /// La siembra guarda **dos** instantáneas con el mismo árbol real: la deduplicación guarda
+    /// los blobs compartidos una sola vez, así que los bytes únicos tienen que caber en lo que
+    /// ocupa **una** copia y no en lo que las dos declaran procesar. La cota es estricta y no
+    /// exacta a propósito: los bytes del plan son de **paquete** —ya comprimidos y cifrados—,
+    /// y su tamaño no se promete por debajo.
+    ///
+    /// La semilla es **grande** y repetitiva a propósito: con el contenido pequeño de siempre,
+    /// el sobrecoste del paquete —los blobs de árbol, de instantánea y de configuración— pesa
+    /// más que el contenido y la cota no puede salir ni con deduplicación perfecta. Aquí el
+    /// empaquetado encoge, la suma lógica domina y la cota mide lo que dice medir.
+    #[test]
+    fn los_bytes_unicos_miden_el_contenido_deduplicado_y_no_la_suma_logica() {
+        let destino = Destino::nuevo();
+        let contenido = vec![b'x'; 128 * 1024];
+        let siembra = sembrar_snapshots_con_contenido(
+            &destino.ruta,
+            PASSPHRASE_DE_PRUEBA,
+            &["2026-01-01T10:00:00Z", "2026-01-02T10:00:00Z"],
+            &contenido,
+        );
+
+        // La suma del tamaño lógico: lo que cada instantánea declara haber procesado. Las dos
+        // comparten el árbol, así que la suma cuenta el contenido dos veces —exactamente la
+        // sobreestimación que esta métrica viene a no heredar—.
+        let suma_logica: u64 = siembra
+            .identificadores
+            .iter()
+            .map(|identificador| {
+                snapshot_guardado(&destino.ruta, PASSPHRASE_DE_PRUEBA, identificador)
+                    .summary
+                    .expect("la instantánea sembrada lleva su resumen")
+                    .total_bytes_processed
+            })
+            .sum();
+        assert!(
+            suma_logica > 0,
+            "la siembra tiene que declarar tamaño lógico para que la cota mida algo"
+        );
+
+        let desenlace = bytes_unicos_del_repositorio_con(
+            &destino.acceso(PASSPHRASE_DE_PRUEBA),
+            destino.backends(),
+            barras_mudas(),
+        )
+        .expect("un repositorio sembrado se deja medir");
+
+        let LosBytesUnicosDelDestino::BytesUnicos(cifra) = desenlace else {
+            panic!("un repositorio con instantáneas tiene una cifra: salió {desenlace:?}");
+        };
+
+        assert!(
+            cifra > 0,
+            "hay contenido referenciado: la cifra no puede ser cero, y salió {cifra}"
+        );
+        assert!(
+            cifra < suma_logica,
+            "dos instantáneas con el mismo árbol comparten blobs: la cifra ({cifra}) tiene que \
+             ser menor que la suma del tamaño lógico ({suma_logica})"
+        );
+    }
+
+    /// Un destino **sin repositorio** contesta que no lo hay y queda intacto.
+    ///
+    /// Es el escenario que distingue esta lectura de la puesta en marcha: si el camino fuera el
+    /// de `poner_en_marcha`, un destino vacío acabaría con un repositorio recién creado por una
+    /// petición que solo quería medir. Aquí se pregunta por la configuración y, si no está, se
+    /// dice que no hay repositorio sin crear nada.
+    #[test]
+    fn la_lectura_no_inicializa_un_destino_sin_repositorio() {
+        let destino = Destino::nuevo();
+        std::fs::create_dir_all(&destino.ruta).expect("el destino vacío de la prueba se crea");
+
+        let desenlace = bytes_unicos_del_repositorio_con(
+            &destino.acceso(PASSPHRASE_DE_PRUEBA),
+            destino.backends(),
+            barras_mudas(),
+        )
+        .expect("un destino alcanzable y vacío no es un error");
+
+        assert_eq!(
+            desenlace,
+            LosBytesUnicosDelDestino::SinRepositorio,
+            "un destino sin configuración tiene que decir que no hay repositorio"
+        );
+        assert!(
+            !destino.tiene_repositorio(),
+            "la lectura inicializó el destino: hay configuración donde no la había"
+        );
+        assert!(
+            destino.instantanea().is_empty(),
+            "la lectura escribió algo en un destino que estaba vacío: {:?}",
+            destino.instantanea()
+        );
+    }
+
+    /// Calcular la métrica **no escribe** nada en el destino.
+    ///
+    /// La lectura corre con el destino entero en **solo lectura**, con el mismo control de
+    /// permisos que `el_plan_de_purga_se_calcula_sin_escribir_en_el_destino` usa en la
+    /// retención —el [`SoloLectura`] del arnés, que es la única implementación—. El control
+    /// lleva su **mordida**: primero se comprueba que una escritura de verdad falla con el
+    /// destino así —y si no, los permisos no están mordiendo y la prueba no mediría nada—,
+    /// y solo después se mide la lectura.
+    ///
+    /// Lo que se mide es el **camino entero** de la lectura y no solo el plan: la apertura,
+    /// el índice y el cálculo —el gancho hace los tres—, todos con el destino sin permiso de
+    /// escritura.
+    #[test]
+    fn calcular_los_bytes_unicos_no_escribe_en_el_destino() {
+        let directorio = directorio_de_prueba();
+        let ruta = directorio.ruta().join("repositorio");
+        let siembra = sembrar_snapshots(&ruta, PASSPHRASE_DE_PRUEBA, &["2026-01-01T10:00:00Z"]);
+
+        // El repositorio de referencia se abre **antes** de quitar los permisos: es el que
+        // permite morder el control, y no el que se mide.
+        let repositorio = abrir_local(&ruta, PASSPHRASE_DE_PRUEBA);
+
+        let solo_lectura = SoloLectura::nuevo(&ruta);
+
+        // El control: una escritura de verdad tiene que fallar con el destino así.
+        let retirada = repositorio
+            .delete_snapshots(&[siembra.identificadores[0]
+                .parse()
+                .expect("el identificador de una instantánea sembrada es un hex válido")])
+            .expect_err(
+                "el destino está en solo lectura y la biblioteca retiró una instantánea: los \
+                 permisos no están mordiendo, así que la prueba pasaría sin medir nada —¿se \
+                 está corriendo esto como `root`?—",
+            );
+        assert!(
+            !retirada.display_log().is_empty(),
+            "el fallo de escritura no trae motivo"
+        );
+
+        // Y la lectura, que es lo que se mide: sale con su cifra, con el destino entero en
+        // solo lectura. Que esto falle significa que la lectura escribe, y «calcular la
+        // métrica no toca nada» sería falso.
+        let desenlace = bytes_unicos_del_repositorio_con(
+            &acceso_local(&ruta, PASSPHRASE_DE_PRUEBA),
+            backends_locales(&ruta),
+            barras_mudas(),
+        )
+        .expect(
+            "medido: medir los bytes únicos solo lee el destino —apertura, índice y plan de \
+             purga—, así que tiene que salir con el destino en solo lectura",
+        );
+
+        drop(solo_lectura);
+        drop(repositorio);
+
+        let LosBytesUnicosDelDestino::BytesUnicos(cifra) = desenlace else {
+            panic!("la lectura de un repositorio sembrado trae una cifra: salió {desenlace:?}");
+        };
+        assert!(
+            cifra > 0,
+            "el contenido sembrado sigue referenciado: la cifra no puede ser cero, y salió \
+             {cifra}"
+        );
+    }
+
+    /// Un destino que **rechaza** la conexión es un fallo del destino, no una passphrase, y la
+    /// lectura de los bytes llega por el mismo error tipado que la comprobación de salud.
+    #[test]
+    fn un_destino_que_rechaza_es_un_fallo_del_destino_en_la_lectura_de_los_bytes() {
+        let acceso = Acceso {
+            endpoint: destino_de_s3_que_rechaza(),
+            bucket: "cubo-que-rechaza-en-la-lectura-de-los-bytes".to_owned(),
+            region: "eu-south-2".to_owned(),
+            access_key_id: "clave-de-acceso-distinguible".to_owned(),
+            secret_access_key: SecretString::new(CLAVE_SECRETA_DE_PRUEBA.to_owned()),
+            passphrase: SecretString::new(PASSPHRASE_DE_PRUEBA.to_owned()),
+        };
+
+        let error = bytes_unicos_del_repositorio(&acceso, barras_mudas())
+            .expect_err("un destino que rechaza no se puede medir");
+
+        assert!(
+            matches!(error, Error::DestinoNoAlcanzable { .. }),
+            "un destino que rechaza tiene que llegar como destino inalcanzable: salió {error:?}"
+        );
+    }
+
+    /// El tope acota la lectura de los bytes contra un destino que **acepta y no contesta**.
+    ///
+    /// Es la misma prueba discriminante que la de la comprobación de salud, y se repite aquí
+    /// porque el camino es otro: la lectura tiene su propio tope —el requisito de la métrica
+    /// dice que la espera se acota igual que la del resto de lecturas del destino—, y un tope
+    /// agotado tiene que llegar como «el destino no se alcanza», no como un pánico ni como una
+    /// espera sin fin.
+    #[test]
+    fn un_destino_que_se_traga_la_peticion_lo_corta_el_tope_en_la_lectura_de_los_bytes() {
+        let acceso = Acceso {
+            endpoint: destino_de_s3_que_se_traga_la_peticion(),
+            bucket: "cubo-que-se-traga-la-peticion".to_owned(),
+            region: "eu-south-2".to_owned(),
+            access_key_id: "clave-de-acceso-distinguible".to_owned(),
+            secret_access_key: SecretString::new(CLAVE_SECRETA_DE_PRUEBA.to_owned()),
+            passphrase: SecretString::new(PASSPHRASE_DE_PRUEBA.to_owned()),
+        };
+
+        let empezado = std::time::Instant::now();
+        let error = bytes_unicos_del_repositorio(&acceso, barras_mudas())
+            .expect_err("un destino que no contesta no se puede medir");
+        let tardado = empezado.elapsed();
+
+        assert!(
+            tardado < Duration::from_secs(12),
+            "el tope no cortó la lectura: tardó {tardado:?} contra un destino que acepta y no \
+             contesta, con un tope declarado de {TOPE_DEL_DESTINO:?}"
+        );
+
+        let Error::DestinoNoAlcanzable { motivo, .. } = error else {
+            panic!("el tope agotado tiene que llegar como `DestinoNoAlcanzable`: llegó {error:?}");
+        };
+        assert!(
+            motivo.contains("tope"),
+            "el desenlace tiene que ser el del tope de Kesto y no el de la biblioteca: {motivo}"
+        );
+        assert!(
+            !motivo.contains(CLAVE_SECRETA_DE_PRUEBA) && !motivo.contains(PASSPHRASE_DE_PRUEBA),
+            "el motivo del tope publica un secreto: {motivo}"
+        );
+    }
+
+    /// Una passphrase que no abre es un **fallo de la passphrase**, no un cero.
+    ///
+    /// Es la gemela de `una_passphrase_que_no_abre_es_un_fallo_de_la_passphrase` en la lectura
+    /// de los bytes: el mismo código C002 de la biblioteca —`is_incorrect_password`— distingue
+    /// aquí «la passphrase no abre» de «el destino no se alcanza». El desenlace NO es un cero:
+    /// un cero en el panel diría «repositorio vacío» de un repositorio cuyo contenido está
+    /// ahí, solo que con otra clave. La fachada del motor traduce cualquier fallo de esta
+    /// lectura a `502`, así que con el desenlace rustic tipado el borde ya no puede derivar en
+    /// cero.
+    #[test]
+    fn una_passphrase_que_no_abre_es_un_fallo_en_la_metrica() {
+        let destino = Destino::nuevo();
+        sembrar_snapshots(
+            &destino.ruta,
+            PASSPHRASE_DE_PRUEBA,
+            &["2026-01-01T10:00:00Z"],
+        );
+
+        let error = bytes_unicos_del_repositorio_con(
+            &destino.acceso(OTRA_PASSPHRASE_DE_PRUEBA),
+            destino.backends(),
+            barras_mudas(),
+        )
+        .expect_err("con la passphrase equivocada el repositorio no abre y no se mide");
+
+        assert!(
+            matches!(error, Error::PassphraseNoAbre { .. }),
+            "la métrica tiene que distinguir «la passphrase no abre» de «no se alcanza» y de un \
+             cero: salió {error:?}"
+        );
+    }
+
+    /// Dos repositorios en el mismo bucket no se deduplican entre sí.
+    ///
+    /// Cubre el escenario del delta con el modelo físico de Kesto: `endpoint` y `bucket` van
+    /// sin prefijo, así que «mismo bucket» es la **misma raíz** de repositorio —dos filas que
+    /// lo compartan abren el mismo repo, cada llamada con la passphrase de su fila y un juego
+    /// nuevo de backends, que es lo que hace el motor por ejecución. Lo que el escenario
+    /// exige y aquí se mide: la llamada de cada fila calcula contra lo que **ella** abrió —la
+    /// que abre lleva su cifra, que ni se rebaja ni se reparte por la otra, y la que no abre
+    /// **falla** con la passphrase, sin heredar un cero ni la cifra ajena.
+    #[test]
+    fn dos_repositorios_en_el_mismo_bucket_no_se_deduplican_entre_si() {
+        let destino = Destino::nuevo();
+        let contenido = vec![b'x'; 128 * 1024];
+        sembrar_snapshots_con_contenido(
+            &destino.ruta,
+            PASSPHRASE_DE_PRUEBA,
+            &["2026-01-01T10:00:00Z"],
+            &contenido,
+        );
+
+        // La fila que abre: su cifra, la de SU repositorio, y en positivo.
+        let desenlace = bytes_unicos_del_repositorio_con(
+            &destino.acceso(PASSPHRASE_DE_PRUEBA),
+            destino.backends(),
+            barras_mudas(),
+        )
+        .expect("la fila con la passphrase de la siembra abre su repositorio");
+        let LosBytesUnicosDelDestino::BytesUnicos(cifra) = desenlace else {
+            panic!("la fila que abre trae una cifra: salió {desenlace:?}");
+        };
+        assert!(
+            cifra > 0,
+            "el repositorio del bucket tiene contenido referenciado: la cifra no puede ser \
+             cero, y salió {cifra}"
+        );
+
+        // La otra fila: mismo bucket, otra passphrase. No un cero —diría «vacío» de un repo
+        // que tiene contenido— ni la cifra de la primera —no es suya—: fallo de la passphrase.
+        let error = bytes_unicos_del_repositorio_con(
+            &destino.acceso(OTRA_PASSPHRASE_DE_PRUEBA),
+            destino.backends(),
+            barras_mudas(),
+        )
+        .expect_err("la fila con otra passphrase no abre el repositorio del bucket");
+        assert!(
+            matches!(error, Error::PassphraseNoAbre { .. }),
+            "la fila que no abre no hereda ni un cero ni la cifra ajena: salió {error:?}"
+        );
+
+        // Y la primera no se inmuta: repetir su métrica tras el fallo de la otra da la misma
+        // cifra —ni rebaja ni reparto por lo que «guarda» la otra fila.
+        let desenlace_de_nuevo = bytes_unicos_del_repositorio_con(
+            &destino.acceso(PASSPHRASE_DE_PRUEBA),
+            destino.backends(),
+            barras_mudas(),
+        )
+        .expect("la fila que abre sigue abriendo tras el fallo de la otra");
+        let LosBytesUnicosDelDestino::BytesUnicos(cifra_de_nuevo) = desenlace_de_nuevo else {
+            panic!("la repetición trae una cifra: salió {desenlace_de_nuevo:?}");
+        };
+        assert_eq!(
+            cifra, cifra_de_nuevo,
+            "la cifra de la fila que abre se alteró por la llamada de la otra: {cifra} pasó a \
+             {cifra_de_nuevo}"
         );
     }
 

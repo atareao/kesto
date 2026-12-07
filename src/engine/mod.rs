@@ -76,8 +76,9 @@ use crate::db::entities::{
 };
 use crate::docker::{Cliente, Orden};
 use crate::rustic::{
-    Acceso, BarrasDelMotor, LoQueContestaElDestino, PuestaEnMarcha, Repositorio, ResumenDeSnapshot,
-    TOPE_DEL_DESTINO, con_tope, salud_del_repositorio,
+    Acceso, BarrasDelMotor, LoQueContestaElDestino, LosBytesUnicosDelDestino, PuestaEnMarcha,
+    Repositorio, ResumenDeSnapshot, TOPE_DEL_DESTINO, bytes_unicos_del_repositorio, con_tope,
+    salud_del_repositorio,
 };
 
 use cola::Cola;
@@ -153,6 +154,29 @@ pub type AbridorDeRepositorios =
 pub type ComprobadorDeSalud =
     fn(&Acceso, BarrasDelMotor) -> Result<LoQueContestaElDestino, crate::rustic::Error>;
 
+/// Cómo se mide el espacio en S3 de un repositorio a partir de su fila.
+///
+/// Es el punto de inyección **gemelo** de [`ComprobadorDeSalud`], y existe por una razón que el
+/// abridor no cubre: la lectura de los bytes únicos **no puede pasar por
+/// [`AbridorDeRepositorios`]** —[`Repositorio::poner_en_marcha`] inicializa el destino cuando no
+/// hay repositorio, y una métrica de lectura no crea repositorios por donde pasa—, así que la
+/// fachada necesita su propia boca de producción: la primitiva de solo lectura del módulo de la
+/// biblioteca, [`bytes_unicos_del_repositorio`], que mira sin inicializar. Con él, una prueba
+/// inyecta una función que mide un destino **local** —o devuelve un desenlace fijo— sin hablar
+/// con nadie, y lo que la capa HTTP necesita medir es **su** camino: sacar el trabajo del runtime
+/// de Tokio y traducir los desenlaces.
+///
+/// Es una **función** y no un cierre, por lo mismo que el abridor y el comprobador: un puntero a
+/// función no captura nada, así que lo que se inyecta no puede llevar dentro credenciales ni una
+/// ruta que no se vea en el sitio donde se inyectó.
+///
+/// Lo que devuelve son los **hechos** del destino ([`LosBytesUnicosDelDestino`] o un error
+/// tipado), y quien decide qué significa cada uno para el cable es esta fachada —ver
+/// [`Motor::medir_los_bytes_unicos`]—: «sin repositorio» vale cero, y un fallo de la biblioteca
+/// es el error que el borde traduce a `502`.
+pub type MedidorDeEspacio =
+    fn(&Acceso, BarrasDelMotor) -> Result<LosBytesUnicosDelDestino, crate::rustic::Error>;
+
 /// Los ajustes del motor: con qué habla y cuánto espera.
 ///
 /// Los dos plazos van aquí y no son constantes sueltas por la misma razón que el abridor: son lo
@@ -178,6 +202,9 @@ pub struct Ajustes {
     /// Cómo se comprueba la salud de un repositorio: la primitiva de solo lectura en producción, un
     /// desenlace inyectado en las pruebas.
     pub comprobador: ComprobadorDeSalud,
+    /// Cómo se mide el espacio en S3 de un repositorio: la primitiva de solo lectura en
+    /// producción, un desenlace inyectado en las pruebas.
+    pub medidor_de_espacio: MedidorDeEspacio,
     /// Contenedores que hay que detener antes de tomar el backup y reiniciar después.
     ///
     /// `KESTO_STOP_CONTAINERS` es una lista separada por comas de nombres o IDs de contenedor.
@@ -199,6 +226,7 @@ impl Ajustes {
             raiz_de_copias: raiz_de_copias_por_defecto(),
             abridor: Repositorio::poner_en_marcha,
             comprobador: salud_del_repositorio,
+            medidor_de_espacio: bytes_unicos_del_repositorio,
             stop_containers: Vec::new(),
         }
     }
@@ -221,6 +249,16 @@ impl Ajustes {
     /// Los mismos ajustes con otro comprobador de salud.
     pub fn con_comprobador(mut self, comprobador: ComprobadorDeSalud) -> Self {
         self.comprobador = comprobador;
+        self
+    }
+
+    /// Los mismos ajustes con otro medidor del espacio en S3.
+    ///
+    /// Es el gemelo de [`Ajustes::con_comprobador`] en el punto de inyección de la métrica: las
+    /// pruebas lo usan para medir un destino **local** —o devolver un desenlace fijo— sin hablar
+    /// con nadie, porque lo que mide la capa HTTP es su camino y no el backend.
+    pub fn con_medidor_de_espacio(mut self, medidor: MedidorDeEspacio) -> Self {
+        self.medidor_de_espacio = medidor;
         self
     }
 
@@ -837,6 +875,50 @@ impl Motor {
                 &acceso,
                 BarrasDelMotor::mudas(),
             )))
+        })
+        .await
+    }
+
+    /// Mide los **bytes únicos** que ocupa el repositorio de la fila, **fuera del runtime de
+    /// Tokio**.
+    ///
+    /// Es la fachada de la métrica del espacio, y el contrato con el borde cabe en el JSON del §5:
+    /// la cifra que el manejador publica como `unique_bytes`. El trabajo corre en un hilo de
+    /// bloqueo —la biblioteca construye su propio runtime y entra en pánico si se la llama desde
+    /// dentro del de Tokio, el mismo motivo que en [`Motor::comprobar_salud`]— y los hechos que el
+    /// destino contesta se traducen **aquí**, que es donde se conoce la fila:
+    ///
+    /// - [`LosBytesUnicosDelDestino::SinRepositorio`] es **cero** y no un fallo: un repositorio
+    ///   recién dado de alta, sin copias todavía, muestra un cero honesto en el panel en vez de
+    ///   convertirse en un «repositorio caído» por arte de una lectura.
+    /// - [`LosBytesUnicosDelDestino::BytesUnicos`] es la cifra, y sube tal cual.
+    /// - Un fallo de la biblioteca —un destino que no contesta, una passphrase que no abre, un
+    ///   contenido que no se deja leer— es [`ErrorDelMotor::Repositorio`], el que el borde traduce
+    ///   a `502`. Un destino caído **no** es un cero: sustituirlo por una cifra sería inventar un
+    ///   número donde hay un problema.
+    ///
+    /// La lectura corre con el medidor de producción —[`bytes_unicos_del_repositorio`], que mira el
+    /// destino **sin inicializarlo** y pone su propio tope—, así que el tope agotado ya llega aquí
+    /// como [`Error::DestinoNoAlcanzable`] y de aquí sale como `Repositorio`, igual que el resto de
+    /// lecturas del destino.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorDelMotor::Repositorio`] con la causa de la biblioteca y el motivo ya depurado —sin
+    /// secretos—, y [`ErrorDelMotor::TrabajoInterrumpido`] si el hilo de bloqueo se cae.
+    pub async fn medir_los_bytes_unicos(&self, acceso: Acceso) -> Result<u64, ErrorDelMotor> {
+        let medidor = self.0.contexto.ajustes.medidor_de_espacio;
+
+        fuera_del_runtime(move || {
+            medidor(&acceso, BarrasDelMotor::mudas())
+                .map(|desenlace| match desenlace {
+                    LosBytesUnicosDelDestino::SinRepositorio => 0,
+                    LosBytesUnicosDelDestino::BytesUnicos(bytes) => bytes,
+                })
+                .map_err(|causa| ErrorDelMotor::Repositorio {
+                    motivo: ejecucion::motivo_de_la_biblioteca(&causa.to_string(), &acceso),
+                    causa,
+                })
         })
         .await
     }
@@ -1762,14 +1844,16 @@ mod tests {
         SaludDeRepositorio, Tareas, Targets, TipoDeTarget,
     };
     use crate::rustic::{
-        Acceso, BarrasDelMotor, Error, LoQueContestaElDestino, PuestaEnMarcha, Repositorio,
+        Acceso, BarrasDelMotor, Error, LoQueContestaElDestino, LosBytesUnicosDelDestino,
+        PuestaEnMarcha, Repositorio,
     };
     use crate::secret::SecretString;
     use crate::test_support::{
         CLAVE_SECRETA_DE_PRUEBA, DirectorioDePrueba, PASSPHRASE_DE_PRUEBA, SEMILLA,
         SEMILLA_CONTENIDO, abridor_local, abrir_local, base_con_clave, destino_de_s3_que_rechaza,
-        destino_de_s3_que_se_traga_la_peticion, directorio_de_prueba, nombre_de_tarea_de_prueba,
-        sembrar_snapshots, snapshot_guardado, volcado_guardado,
+        destino_de_s3_que_se_traga_la_peticion, directorio_de_prueba, medidor_local,
+        nombre_de_tarea_de_prueba, sembrar_snapshots, sembrar_snapshots_con_contenido,
+        snapshot_guardado, volcado_guardado,
     };
 
     /// Un plazo generoso para esperar a que una ejecución termine.
@@ -2367,6 +2451,19 @@ mod tests {
         fn motor_con(&self, abridor: super::AbridorDeRepositorios) -> Motor {
             Motor::arrancar(
                 Ajustes::nuevos(SOCKET_QUE_NO_EXISTE).con_abridor(abridor),
+                self.dependencias.clone(),
+            )
+            .expect("el motor se monta desde dentro del runtime de la prueba")
+        }
+
+        /// Monta el motor con el medidor del espacio que se le diga.
+        ///
+        /// Es el gemelo de [`Aparato::motor_con`] en el otro punto de inyección de la lectura
+        /// del espacio: el abridor de aquí es el de producción —el de S3— porque esta lectura
+        /// no pasa por él, y el medidor es el que la prueba necesita.
+        fn motor_con_medidor(&self, medidor: super::MedidorDeEspacio) -> Motor {
+            Motor::arrancar(
+                Ajustes::nuevos(SOCKET_QUE_NO_EXISTE).con_medidor_de_espacio(medidor),
                 self.dependencias.clone(),
             )
             .expect("el motor se monta desde dentro del runtime de la prueba")
@@ -4025,6 +4122,148 @@ mod tests {
         );
     }
 
+    // ── La lectura de los bytes únicos del espacio ──────────────────────────
+    //
+    // Cubre la fachada que la tarjeta «Espacio en S3» va a pedir. El medidor va inyectado por
+    // el mismo motivo que el comprobador de salud: lo que la fachada añade —el trabajo fuera
+    // del runtime de Tokio y la traducción de errores— se mide con desenlaces que no hablan
+    // con nadie, y el contenido de verdad lo mide el módulo de la biblioteca con su gancho
+    // local. El camino de S3 —con su tope— se mide aquí abajo contra el oyente que se traga
+    // la petición, como el resto de lecturas del destino.
+
+    /// **La métrica del espacio se mide contra el repositorio de la fila, fuera del runtime.**
+    ///
+    /// Lo que se afirma: que la llamada contesta desde dentro de un runtime de Tokio —que es
+    /// donde corre un manejador, y donde la biblioteca entra en pánico si se la llama a pelo—,
+    /// que mira el **repositorio** que describe la fila, y que la cifra que sube es la del
+    /// contenido deduplicado.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn los_bytes_unicos_se_miden_contra_el_repositorio_de_la_fila() {
+        const UNA_COPIA: u64 = 128 * 1024;
+
+        let aparato = Aparato::nuevo().await;
+        // Dos instantáneas con el mismo árbol y una semilla grande: la cifra del contenido
+        // deduplicado cabe en lo que ocupa **una** copia, muy por debajo de lo que las dos
+        // declaran procesar.
+        let contenido = vec![b'x'; UNA_COPIA as usize];
+        sembrar_snapshots_con_contenido(
+            &aparato.destino,
+            PASSPHRASE_DE_PRUEBA,
+            &["2026-01-01T10:00:00Z", "2026-01-02T10:00:00Z"],
+            &contenido,
+        );
+        let motor = aparato.motor_con_medidor(medidor_local);
+
+        let cifra = motor
+            .medir_los_bytes_unicos(aparato.acceso_de(&aparato.repositorio).await)
+            .await
+            .expect("el repositorio sembrado se deja medir");
+
+        assert!(
+            cifra > 0 && cifra < UNA_COPIA,
+            "dos copias deduplicadas de una semilla de {UNA_COPIA} bytes tienen que dar una \
+             cifra entre cero y una sola copia, y salió {cifra}"
+        );
+    }
+
+    /// **Un destino sin repositorio da cero, y no un error.**
+    ///
+    /// Es la mitad del contrato que decide el código HTTP: un repositorio recién dado de alta,
+    /// sin copias todavía, tiene que mostrar un `0` en el panel y no un «repositorio caído» por
+    /// arte de una lectura. El desenlace «sin repositorio» es un valor, no un fallo.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn un_destino_sin_repositorio_da_cero_y_no_un_error() {
+        let aparato = Aparato::nuevo().await;
+        let motor = aparato.motor_con_medidor(medidor_local);
+
+        let cifra = motor
+            .medir_los_bytes_unicos(aparato.acceso_de(&aparato.repositorio).await)
+            .await
+            .expect("un destino alcanzable y sin repositorio no es un fallo");
+
+        assert_eq!(
+            cifra, 0,
+            "un destino sin repositorio vale cero bytes únicos: un error aquí convertiría un \
+             repositorio recién dado de alta en «repositorio caído» por arte de una lectura"
+        );
+    }
+
+    /// **Un destino que no contesta es un fallo, y no un cero.**
+    ///
+    /// La otra mitad del contrato, que es la que impide inventar cifras: sustituir un destino
+    /// caído por un `0` enseñaría al operador un espacio vacío donde hay un problema. El
+    /// desenlace tiene que ser el error que el borde traduce a `502`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn un_medidor_que_falla_llega_como_error_del_motor() {
+        let aparato = Aparato::nuevo().await;
+        let motor = aparato.motor_con_medidor(medidor_que_no_alcanza);
+
+        let desenlace = motor
+            .medir_los_bytes_unicos(aparato.acceso_de(&aparato.repositorio).await)
+            .await;
+
+        assert!(
+            matches!(desenlace, Err(ErrorDelMotor::Repositorio { .. })),
+            "un destino que no contesta no puede leerse como «cero bytes únicos»: {desenlace:?}"
+        );
+    }
+
+    /// **Medir el espacio de un repositorio de S3 llega acotado y tipado.**
+    ///
+    /// El mismo desenlace que el resto de lecturas del destino, por la boca de verdad: la
+    /// métrica corre con el medidor de **producción** —el que construye el backend de S3 y pone
+    /// el tope de Kesto— contra un oyente que acepta la conexión y no contesta. Tiene que
+    /// llegar como [`ErrorDelMotor::Repositorio`] con [`Error::DestinoNoAlcanzable`] dentro
+    /// —lo que el borde traduce a `502`—, dentro del plazo del tope, con el motivo nombrando
+    /// el destino y sin publicar secretos.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn medir_los_bytes_unicos_de_s3_llega_acotado_y_tipado() {
+        let aparato = Aparato::nuevo().await;
+        let endpoint = destino_de_s3_que_se_traga_la_peticion();
+        let repositorio = aparato
+            .dar_de_alta_el_repositorio_con_endpoint("destino-mudo-del-espacio", &endpoint)
+            .await;
+
+        // Los ajustes de **producción**: su medidor es el de S3 y el tope es el de Kesto.
+        let motor = aparato.motor_y_ajustes(Ajustes::nuevos(SOCKET_QUE_NO_EXISTE));
+        let acceso = aparato.acceso_de(&repositorio).await;
+
+        let empezado = Instant::now();
+        let error = motor
+            .medir_los_bytes_unicos(acceso)
+            .await
+            .expect_err("un destino que no contesta no se deja medir");
+        let tardado = empezado.elapsed();
+
+        assert!(
+            tardado < Duration::from_secs(12),
+            "la métrica del espacio no está acotada: tardó {tardado:?} contra un destino que \
+             acepta y no contesta"
+        );
+
+        let (causa, motivo) = match error {
+            ErrorDelMotor::Repositorio { causa, motivo } => (causa, motivo),
+            otro => panic!(
+                "el fallo de la métrica tiene que llegar como `ErrorDelMotor::Repositorio` y \
+                 llegó como {otro:?}"
+            ),
+        };
+
+        assert!(
+            matches!(causa, Error::DestinoNoAlcanzable { .. }),
+            "el tope agotado tiene que llegar como un fallo de destino —el que el borde traduce \
+             a `502`— y llegó como {causa:?}"
+        );
+        assert!(
+            motivo.contains(&endpoint),
+            "el motivo tiene que nombrar el destino al que no se llegó: {motivo}"
+        );
+        assert!(
+            !motivo.contains(CLAVE_SECRETA_DE_PRUEBA) && !motivo.contains(PASSPHRASE_DE_PRUEBA),
+            "el motivo de la métrica publica un secreto del repositorio: {motivo}"
+        );
+    }
+
     /// **La restauración que no llega a término publica su aviso de cierre como `fallida`.**
     ///
     /// Es el hallazgo de auditoría que se perdía: publicando el cierre **dentro** del trabajo —en el
@@ -4820,6 +5059,21 @@ mod tests {
     ) -> Result<LoQueContestaElDestino, Error> {
         Err(Error::AccesoInvalido {
             campo: "bucket".to_owned(),
+        })
+    }
+
+    /// El medidor del espacio que **no llega**: falla siempre como destino inalcanzable.
+    ///
+    /// Es el instrumento de la traducción de errores de la métrica: un destino que no contesta
+    /// tiene que llegar como [`ErrorDelMotor::Repositorio`] —lo que el borde traduce a `502`— y
+    /// nunca como un cero, que sería una cifra inventada.
+    fn medidor_que_no_alcanza(
+        _acceso: &Acceso,
+        _barras: BarrasDelMotor,
+    ) -> Result<LosBytesUnicosDelDestino, Error> {
+        Err(Error::DestinoNoAlcanzable {
+            destino: "el-medidor-de-esta-prueba".to_owned(),
+            motivo: "el medidor de esta prueba no llega".to_owned(),
         })
     }
 

@@ -18,4 +18,12 @@ export const claves = {
   snapshots: (repositoryId: string, filtros: FiltrosDeSnapshots = {}) =>
     ['snapshots', repositoryId, filtros] as const,
   restauraciones: (filtros: FiltrosDeRestauraciones = {}) => ['restauraciones', filtros] as const,
+  /**
+   * Espacio en S3 de **un** repositorio (`GET /api/v1/repositories/{id}/space`).
+   * Vive en su propio espacio de nombres a propósito: la entrada de caché ya no
+   * es un listado de instantáneas, y reutilizar `snapshots` mentiría sobre lo
+   * que hay guardado. La raíz `['espacio', id]` es también el prefijo por el
+   * que se invalida al reintentar.
+   */
+  espacio: (repositoryId: string) => ['espacio', repositoryId] as const,
 }

@@ -43,7 +43,7 @@ use uuid::Uuid;
 use crate::config::{Config, Lookup};
 use crate::db::crypto::Clave;
 use crate::docker::{Cliente, ETIQUETA_DE_FUENTE_DE_COPIA, VALOR_DE_FUENTE_DE_COPIA};
-use crate::engine::{Ajustes, ComprobadorDeSalud, Dependencias, Motor};
+use crate::engine::{Ajustes, ComprobadorDeSalud, Dependencias, MedidorDeEspacio, Motor};
 use crate::rustic::BarrasDelMotor;
 use crate::secret::SecretString;
 use crate::state::{AppState, AuthState, EstadoDeBase};
@@ -290,6 +290,78 @@ pub(crate) fn directorio_de_prueba() -> DirectorioDePrueba {
     DirectorioDePrueba { ruta }
 }
 
+/// El destino entero en **solo lectura**, con la vuelta puesta en su `Drop`.
+///
+/// Los permisos se quitan de forma recursiva —los directorios sin escribir, los ficheros
+/// sin escribir— y se devuelven al soltarse, **incluido** el caso de que la prueba entre
+/// en pánico: sin la vuelta, el `Drop` de la guarda del directorio temporal no podría
+/// borrarlo —`remove_dir_all` necesita escribir— y quedaría basura en el directorio
+/// temporal del sistema, que aquí es RAM.
+///
+/// Es el instrumento con el que las pruebas afirman que una operación **no escribe** nada
+/// en el destino: la operación que se mide corre con el destino entero sin permiso de
+/// escritura, y salir con un resultado bueno es la prueba. Con la guarda [`SoloLectura`]
+/// en el arnés y no copiada en cada módulo, el control de permisos es **uno**: la misma
+/// técnica, el mismo orden de vuelta y una sola implementación que mantener.
+pub(crate) struct SoloLectura {
+    /// Las entradas a las que hay que devolverles los permisos, con los suyos.
+    originales: Vec<(PathBuf, std::fs::Permissions)>,
+}
+
+impl SoloLectura {
+    /// Deja `raiz` y todo lo que cuelga de ella sin permiso de escritura.
+    pub(crate) fn nuevo(raiz: &Path) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut originales = Vec::new();
+
+        for entrada in caminos(raiz) {
+            let originales_de_la_entrada = std::fs::metadata(&entrada)
+                .expect("cada entrada del destino tiene metadatos")
+                .permissions();
+            let mut de_solo_lectura = originales_de_la_entrada.clone();
+            let modo = if entrada.is_dir() { 0o555 } else { 0o444 };
+            de_solo_lectura.set_mode(modo);
+            std::fs::set_permissions(&entrada, de_solo_lectura)
+                .expect("los permisos del destino se pueden cambiar");
+
+            originales.push((entrada, originales_de_la_entrada));
+        }
+
+        Self { originales }
+    }
+}
+
+impl Drop for SoloLectura {
+    fn drop(&mut self) {
+        // Al revés de como se quitaron: primero los ficheros, después los directorios que
+        // los contienen. Con el orden contrario, un directorio que recupera su escritura
+        // antes que sus ficheros no impide nada, pero devolver la escritura al padre
+        // mientras un hijo sigue sin ella tampoco ayuda a nadie; el orden inverso es el
+        // que deja el árbol escribible en cuanto termina la primera vuelta.
+        for (entrada, permisos) in self.originales.drain(..).rev() {
+            let _ = std::fs::set_permissions(&entrada, permisos);
+        }
+    }
+}
+
+/// `raiz` y todo lo que cuelga de ella, los directorios **antes** que su contenido.
+fn caminos(raiz: &Path) -> Vec<PathBuf> {
+    fn recorrer(actual: &Path, vistos: &mut Vec<PathBuf>) {
+        vistos.push(actual.to_path_buf());
+
+        if let Ok(entradas) = std::fs::read_dir(actual) {
+            for entrada in entradas.flatten() {
+                recorrer(&entrada.path(), vistos);
+            }
+        }
+    }
+
+    let mut vistos = Vec::new();
+    recorrer(raiz, &mut vistos);
+    vistos
+}
+
 /// Inodos libres por debajo de los cuales el arnés avisa.
 ///
 /// Un orden de magnitud por debajo de los 1 048 576 inodos de un `tmpfs` —el
@@ -534,6 +606,30 @@ pub(crate) fn comprobador_local(
     barras: BarrasDelMotor,
 ) -> Result<crate::rustic::LoQueContestaElDestino, crate::rustic::Error> {
     crate::rustic::salud_del_repositorio_con(
+        acceso,
+        backends_locales(&ruta_del_endpoint(&acceso.endpoint)),
+        barras,
+    )
+}
+
+/// El medidor del espacio del motor, para las pruebas: mide un repositorio **local**.
+///
+/// Es el gemelo de [`comprobador_local`] en el punto de inyección de la métrica: sin él, las
+/// pruebas de la fachada tendrían que hablar con un S3 de verdad —que no hay—, y lo que hay que
+/// medir es el camino de la fachada —sacar el trabajo del runtime de Tokio y traducir los
+/// desenlaces—, no el backend. La ruta del repositorio sale del **camino** del `endpoint` del
+/// `Acceso` —lo que traduce [`ruta_del_endpoint`]—, igual que en el abridor y el comprobador, así
+/// que un aparato de prueba solo tiene que escribir esa ruta en la fila.
+///
+/// Llama a [`bytes_unicos_del_repositorio_con`](crate::rustic::bytes_unicos_del_repositorio_con)
+/// —el gancho de solo lectura del módulo de la biblioteca, sin tope porque un destino local
+/// contesta en el acto— con los backends locales, y devuelve los hechos tal cual: la traducción a
+/// cifra es del motor.
+pub(crate) fn medidor_local(
+    acceso: &crate::rustic::Acceso,
+    barras: BarrasDelMotor,
+) -> Result<crate::rustic::LosBytesUnicosDelDestino, crate::rustic::Error> {
+    crate::rustic::bytes_unicos_del_repositorio_con(
         acceso,
         backends_locales(&ruta_del_endpoint(&acceso.endpoint)),
         barras,
@@ -814,6 +910,22 @@ pub(crate) struct Siembra {
 ///
 /// El destino tiene que estar **vacío**: esto inicializa el repositorio.
 pub(crate) fn sembrar_snapshots(ruta: &Path, passphrase: &str, fechas: &[&str]) -> Siembra {
+    sembrar_snapshots_con_contenido(ruta, passphrase, fechas, SEMILLA_CONTENIDO)
+}
+
+/// [`sembrar_snapshots`] con el contenido del fichero sembrado **elegido por quien siembra**.
+///
+/// Existe para las pruebas que necesitan una semilla **grande**: con el contenido pequeño de
+/// siempre —24 bytes—, el sobrecoste del paquete —los blobs de árbol, de instantánea y de
+/// configuración— pesa más que el contenido, y una cota del tipo «la cifra empaquetada es menor
+/// que la suma lógica» no puede salir ni con deduplicación perfecta. Con un fichero grande y
+/// repetitivo el empaquetado encoge, la suma lógica domina y la cota mide lo que dice medir.
+pub(crate) fn sembrar_snapshots_con_contenido(
+    ruta: &Path,
+    passphrase: &str,
+    fechas: &[&str],
+    contenido: &[u8],
+) -> Siembra {
     let backends = backends_locales(ruta);
     let credenciales = Credentials::Password(passphrase.to_owned());
 
@@ -830,7 +942,7 @@ pub(crate) fn sembrar_snapshots(ruta: &Path, passphrase: &str, fechas: &[&str]) 
     // entonces los datos ya están dentro del repositorio.
     let fuente = directorio_de_prueba();
     let fichero = fuente.ruta().join(SEMILLA);
-    std::fs::write(&fichero, SEMILLA_CONTENIDO).expect("el fichero de la semilla se escribe");
+    std::fs::write(&fichero, contenido).expect("el fichero de la semilla se escribe");
     // El camino del nodo dentro del árbol: el de la fuente sin su barra inicial, que es
     // como lo guarda la biblioteca.
     let nodo = fichero.to_string_lossy().trim_start_matches('/').to_owned();
@@ -1197,9 +1309,27 @@ const SOCKET_MUERTO_DEL_MOTOR: &str = "unix:///no/existe/kesto-prueba.sock";
 /// así que la llamada ocurre dentro. Es el mismo camino que usa el módulo del motor en
 /// `Aparato::motor_con`.
 fn motor_de_pruebas(db: &EstadoDeBase, comprobador: ComprobadorDeSalud) -> Motor {
+    // El medidor queda en el de producción: una prueba que solo inyecta el comprobador no
+    // cambia cómo se mide el espacio, y quien necesita otro medidor pasa por
+    // [`estado_de_prueba_con_medidor`].
+    motor_de_pruebas_con_medidor(db, comprobador, crate::rustic::bytes_unicos_del_repositorio)
+}
+
+/// El motor de pruebas con el medidor del espacio que se le diga.
+///
+/// Es el gemelo de [`motor_de_pruebas`] en el tercer punto de inyección de los ajustes: el
+/// defecto del arnés es el medidor de producción —el que habla con S3—, y las pruebas de la
+/// métrica que miden destinos **locales** pasan por aquí con [`medidor_local`]. El resto de
+/// inyecciones —abridor y comprobador— queda igual que en aquél.
+fn motor_de_pruebas_con_medidor(
+    db: &EstadoDeBase,
+    comprobador: ComprobadorDeSalud,
+    medidor: MedidorDeEspacio,
+) -> Motor {
     let ajustes = Ajustes::nuevos(SOCKET_MUERTO_DEL_MOTOR)
         .con_abridor(abridor_local)
-        .con_comprobador(comprobador);
+        .con_comprobador(comprobador)
+        .con_medidor_de_espacio(medidor);
     let dependencias = Dependencias {
         repositorios: db.repositorios.clone(),
         targets: db.targets.clone(),
@@ -1238,6 +1368,29 @@ pub(crate) fn estado_de_prueba_con_comprobador(
     comprobador: ComprobadorDeSalud,
 ) -> AppState {
     let motor = motor_de_pruebas(&db, comprobador);
+
+    AppState::con_resolutor(
+        config,
+        db,
+        motor,
+        Arc::new(ResolvedorDePrueba::sin_resolucion()),
+    )
+    .expect("el estado de prueba se construye")
+}
+
+/// El estado de prueba con un medidor del espacio **inyectado**.
+///
+/// Es el gemelo de [`estado_de_prueba_con_comprobador`] en el punto de inyección de la métrica:
+/// una prueba de la capa HTTP que necesite medir **su** camino —leer la fila, preguntar al motor
+/// y devolver la envoltura— inyecta aquí el medidor que quiera, sin hablar con ningún destino.
+/// El abridor sigue siendo [`abridor_local`], así que el alta sigue funcionando contra un
+/// directorio del sistema de ficheros.
+pub(crate) fn estado_de_prueba_con_medidor(
+    config: Config,
+    db: EstadoDeBase,
+    medidor: MedidorDeEspacio,
+) -> AppState {
+    let motor = motor_de_pruebas_con_medidor(&db, comprobador_local, medidor);
 
     AppState::con_resolutor(
         config,

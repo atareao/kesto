@@ -384,14 +384,12 @@ fn regla(columna: &str, valor: i64) -> Result<i32, Error> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
-
     use rustic_core::PruneOptions;
     use rustic_core::jiff::{Timestamp, tz::TimeZone};
     use rustic_core::repofile::SnapshotFile;
 
     use crate::test_support::{
-        PASSPHRASE_DE_PRUEBA, SEMILLA_CONTENIDO, abrir_local, directorio_de_prueba,
+        PASSPHRASE_DE_PRUEBA, SEMILLA_CONTENIDO, SoloLectura, abrir_local, directorio_de_prueba,
         sembrar_snapshot_ajeno, sembrar_snapshots, volcado_guardado,
     };
 
@@ -931,71 +929,5 @@ mod tests {
     fn snapshot_id(hex: &str) -> rustic_core::repofile::SnapshotId {
         hex.parse()
             .expect("el identificador de una instantánea sembrada es un hex válido")
-    }
-
-    /// El destino entero en **solo lectura**, con la vuelta puesta en su `Drop`.
-    ///
-    /// Los permisos se quitan de forma recursiva —los directorios sin escribir, los ficheros
-    /// sin escribir— y se devuelven al soltarse, **incluido** el caso de que la prueba entre
-    /// en pánico: sin la vuelta, el `Drop` de la guarda del directorio temporal no podría
-    /// borrarlo —`remove_dir_all` necesita escribir— y quedaría basura en el directorio
-    /// temporal del sistema, que aquí es RAM.
-    struct SoloLectura {
-        /// Las entradas a las que hay que devolverles los permisos, con los suyos.
-        originales: Vec<(PathBuf, std::fs::Permissions)>,
-    }
-
-    impl SoloLectura {
-        /// Deja `raiz` y todo lo que cuelga de ella sin permiso de escritura.
-        fn nuevo(raiz: &Path) -> Self {
-            use std::os::unix::fs::PermissionsExt;
-
-            let mut originales = Vec::new();
-
-            for entrada in caminos(raiz) {
-                let originales_de_la_entrada = std::fs::metadata(&entrada)
-                    .expect("cada entrada del destino tiene metadatos")
-                    .permissions();
-                let mut de_solo_lectura = originales_de_la_entrada.clone();
-                let modo = if entrada.is_dir() { 0o555 } else { 0o444 };
-                de_solo_lectura.set_mode(modo);
-                std::fs::set_permissions(&entrada, de_solo_lectura)
-                    .expect("los permisos del destino se pueden cambiar");
-
-                originales.push((entrada, originales_de_la_entrada));
-            }
-
-            Self { originales }
-        }
-    }
-
-    impl Drop for SoloLectura {
-        fn drop(&mut self) {
-            // Al revés de como se quitaron: primero los ficheros, después los directorios que
-            // los contienen. Con el orden contrario, un directorio que recupera su escritura
-            // antes que sus ficheros no impide nada, pero devolver la escritura al padre
-            // mientras un hijo sigue sin ella tampoco ayuda a nadie; el orden inverso es el
-            // que deja el árbol escribible en cuanto termina la primera vuelta.
-            for (entrada, permisos) in self.originales.drain(..).rev() {
-                let _ = std::fs::set_permissions(&entrada, permisos);
-            }
-        }
-    }
-
-    /// `raiz` y todo lo que cuelga de ella, los directorios **antes** que su contenido.
-    fn caminos(raiz: &Path) -> Vec<PathBuf> {
-        fn recorrer(actual: &Path, vistos: &mut Vec<PathBuf>) {
-            vistos.push(actual.to_path_buf());
-
-            if let Ok(entradas) = std::fs::read_dir(actual) {
-                for entrada in entradas.flatten() {
-                    recorrer(&entrada.path(), vistos);
-                }
-            }
-        }
-
-        let mut vistos = Vec::new();
-        recorrer(raiz, &mut vistos);
-        vistos
     }
 }

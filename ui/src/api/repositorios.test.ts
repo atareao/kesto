@@ -1,5 +1,5 @@
 import { instalarFetchFalso } from '../../tests/fetchDePrueba'
-import { comprobarSaludDeRepositorio, comprobarSaludDeTodos } from './repositorios'
+import { comprobarSaludDeRepositorio, comprobarSaludDeTodos, pedirEspacioEnS3 } from './repositorios'
 
 beforeEach(() => {
   vi.unstubAllGlobals()
@@ -7,6 +7,26 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals()
+})
+
+describe('cliente de repositorios — espacio en S3', () => {
+  it('pedir el espacio va por el GET de ese repositorio, consume la envoltura y devuelve los bytes únicos', async () => {
+    const controlador = new AbortController()
+    const fetch = instalarFetchFalso(() => ({
+      status: 200,
+      data: { unique_bytes: 172_032 },
+    }))
+
+    const espacio = await pedirEspacioEnS3('r1', controlador.signal)
+
+    const llamada = fetch.a('/api/v1/repositories/r1/space')[0]
+    expect(llamada?.method).toBe('GET')
+    // La señal va hasta el `fetch`: quien cancela la consulta de React Query
+    // tiene que poder cortar esta petición.
+    expect(llamada?.signal).toBe(controlador.signal)
+    // El dato llega desenvuelto, ya sin la envoltura del §5.
+    expect(espacio).toEqual({ unique_bytes: 172_032 })
+  })
 })
 
 describe('cliente de repositorios — comprobación de salud', () => {

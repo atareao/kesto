@@ -90,13 +90,14 @@ impl ConsultaDelCable {
     }
 }
 
-/// Las siete rutas del recurso, para colgar de la mitad de negocio.
+/// Las ocho rutas del recurso, para colgar de la mitad de negocio.
 ///
 /// Las cinco del §5 —listado, alta, lectura, actualización y borrado— más las dos de la
 /// comprobación de salud: la de un repositorio y la de todos. Las dos son `POST` y no `GET` porque
 /// **tienen efecto de escritura** —persisten el desenlace en la fila—, y el §5 reserva `GET` para lo
 /// que no cambia nada; el listado, que sí es una lectura, **no** comprueba nada: sirve lo que ya
-/// quedó anotado.
+/// quedó anotado. Y la de la métrica del espacio es `GET` por la misma razón de arriba: solo mide
+/// el destino —sin inicializarlo— y no escribe fila alguna.
 ///
 /// `/repositories/health` y `/repositories/{id}` conviven porque el segmento fijo gana al de
 /// parámetro: una petición a `/repositories/health` no se lee como un identificador llamado
@@ -113,6 +114,7 @@ pub fn router() -> Router<AppState> {
             get(leer).put(actualizar).delete(borrar),
         )
         .route("/api/v1/repositories/{id}/health", post(comprobar_salud))
+        .route("/api/v1/repositories/{id}/space", get(espacio))
 }
 
 /// El cuerpo del alta de un repositorio, tal y como llega por el cable.
@@ -1055,6 +1057,70 @@ pub async fn comprobar_salud_de_todos(
     ))
 }
 
+/// Los bytes únicos del repositorio, tal y como viajan por el cable.
+///
+/// Es el **único** campo de la métrica: la ruta no acompaña la cifra del **tamaño lógico** —la
+/// suma del tamaño que declara procesar cada instantánea, que ya publica el listado de
+/// snapshots— porque esa suma es la que esta ruta viene a retirar del panel: cuenta el contenido
+/// que la deduplicación guarda una sola vez como si estuviera varias veces.
+#[derive(Debug, Serialize)]
+struct EspacioDelCable {
+    /// Los bytes únicos del repositorio: el contenido deduplicado referenciado, en bytes
+    /// **empaquetados** —ya comprimidos y cifrados—. Un destino que responde y no tiene
+    /// repositorio viaja como cero, y no como un fallo.
+    unique_bytes: u64,
+}
+
+/// `GET /api/v1/repositories/{id}/space` — los bytes únicos que ocupa el repositorio en S3.
+///
+/// Es la métrica del espacio **por repositorio**: la deduplicación de la biblioteca es
+/// per-repositorio —cada repositorio empaqueta lo suyo con su passphrase—, así que la cifra es la
+/// del repositorio que abre la fila y no se cruza con la de ningún otro, aunque compartan bucket.
+///
+/// Las puertas se comprueban **antes** de hablar con el almacenamiento, como en el resto de rutas
+/// que resuelven un repositorio por identificador: el identificador sin forma de UUID es un `400`
+/// que nombra el campo sin repetir el valor —el segmento llegó por el cable—, y una fila que no
+/// está es un `404` que **no abre destino alguno**: un repositorio inventado no cuesta una
+/// apertura.
+///
+/// Lo que hace la lectura una vez pasadas las puertas lo decide el motor
+/// ([`Motor::medir_los_bytes_unicos`]): mirar el destino **sin inicializarlo**, con el mismo tope
+/// que el resto de lecturas —un destino que acepta y no contesta es un `502` en un plazo
+/// declarado, no una petición sin fin—. Y un destino que responde y no tiene repositorio **no** es
+/// un fallo: es `unique_bytes` en `0`, porque un repositorio recién dado de alta, sin copias
+/// todavía, muestra un cero honesto en el panel y no un «repositorio caído» por arte de una
+/// lectura.
+///
+/// # Errors
+///
+/// `400` — el identificador de la ruta no es un UUID. `404` — no hay fila con ese identificador.
+/// `502` — el destino no contesta, no abre con la passphrase de la fila o no se deja leer.
+/// `500` — el hilo que hablaba con el repositorio se cayó.
+pub async fn espacio(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<ApiResponse, AppError> {
+    // El identificador y la fila, antes de tocar el almacenamiento: las dos puertas del recurso,
+    // en el mismo orden que la lectura y el borrado.
+    let uuid = identificador(&id)?;
+
+    let Some(fila) = state.db.repositorios.leer(&uuid).await? else {
+        return Err(repositorio_ausente());
+    };
+
+    let unique_bytes = state
+        .motor
+        .medir_los_bytes_unicos(acceso_del_repositorio(&fila))
+        .await
+        .map_err(del_motor)?;
+
+    Ok(ApiResponse::new(
+        StatusCode::OK,
+        "espacio del repositorio medido",
+        contenido(&EspacioDelCable { unique_bytes })?,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr};
@@ -1068,17 +1134,19 @@ mod tests {
     use uuid::Uuid;
 
     use crate::api::api_router;
-    use crate::db::entities::{AltaDeRepositorio, SaludDeRepositorio};
-    use crate::rustic::{Acceso, BarrasDelMotor, LoQueContestaElDestino};
+    use crate::db::entities::{AltaDeRepositorio, Repositorio, SaludDeRepositorio};
+    use crate::rustic::{Acceso, BarrasDelMotor, LoQueContestaElDestino, LosBytesUnicosDelDestino};
     use crate::secret::SecretString;
     use crate::state::EstadoDeBase;
     use crate::test_support::{
         OTRA_PASSPHRASE_DE_PRUEBA, PASSPHRASE_DE_PRUEBA, ResolvedorDePrueba, abrir_local,
         base_con_clave, body_json, body_text, capturar_log, config_con_dsn,
-        config_con_dsn_y_endpoint_inseguro, delete, destino_local_de_prueba, directorio_de_prueba,
-        endpoint_de_prueba, estado_de_prueba, estado_de_prueba_con_comprobador,
-        estado_de_prueba_con_resolutor, estado_desarrollo, get, post, post_crudo, post_json,
-        put_json, ruta_del_endpoint, sembrar_snapshots,
+        config_con_dsn_y_endpoint_inseguro, delete, destino_de_s3_que_se_traga_la_peticion,
+        destino_local_de_prueba, directorio_de_prueba, endpoint_de_prueba, estado_de_prueba,
+        estado_de_prueba_con_comprobador, estado_de_prueba_con_medidor,
+        estado_de_prueba_con_resolutor, estado_desarrollo, get, medidor_local, post, post_crudo,
+        post_json, put_json, ruta_del_endpoint, sembrar_snapshots, sembrar_snapshots_con_contenido,
+        snapshot_guardado,
     };
 
     /// Credencial distinguible que las pruebas de rechazo de cuerpo no pueden ver salir.
@@ -4153,6 +4221,453 @@ mod tests {
         assert_eq!(
             endpoint, ENDPOINT_ADMISIBLE,
             "un PUT rechazado no puede haber cambiado el endpoint de la fila"
+        );
+    }
+
+    // ── El espacio en S3 por repositorio ────────────────────────────────────────
+    //
+    // `GET /api/v1/repositories/{id}/space`. Estas pruebas montan el estado con un medidor
+    // **inyectado** en vez del de producción por el mismo motivo que las de la salud: lo que
+    // hay que medir es el camino de la capa HTTP —resolver el identificador, leer la fila,
+    // preguntar al motor y devolver la envoltura— y no el backend, así que el desenlace lo
+    // fija la prueba. El destino mudo de verdad —el que acepta y no contesta— se mide aparte
+    // contra el medidor de producción, que es el que lleva el tope; y las filas de esos
+    // destinos no pasan por el alta: el borde la juzga antes de escribir, y un endpoint de
+    // bucle local la rechazaría, así que la fila entra **directamente** en la base —que es lo
+    // que simula un repositorio dado de alta cuando su destino dejó de contestar.
+
+    /// Cuántas veces se ha llamado al medidor que **no** debe llamarse.
+    ///
+    /// Es el instrumento de «el `404` no abre el destino»: un medidor que solo devolviera un
+    /// desenlace no probaría que no se llamó, y un `panic!` dentro se perdería en el hilo del
+    /// motor —`fuera_del_runtime` lo recogería como un trabajo interrumpido y saldría un
+    /// `500`— en vez de fallar la prueba. El contador se lee desde la prueba, que corre en
+    /// otro hilo que el medidor.
+    static MEDICIONES_INDEBIDAS: AtomicUsize = AtomicUsize::new(0);
+
+    /// El medidor del espacio que **no** debe llamarse: cuenta la llamada y devuelve una cifra.
+    fn medidor_que_no_debe_llamarse(
+        _acceso: &Acceso,
+        _barras: BarrasDelMotor,
+    ) -> Result<LosBytesUnicosDelDestino, crate::rustic::Error> {
+        MEDICIONES_INDEBIDAS.fetch_add(1, Ordering::SeqCst);
+
+        Ok(LosBytesUnicosDelDestino::BytesUnicos(7))
+    }
+
+    /// El medidor que devuelve una cifra o un fallo **según el destino**.
+    ///
+    /// Es lo que permite afirmar el aislamiento de la métrica sin depender del sistema de
+    /// ficheros ni de la red: la cifra y el fallo salen del `endpoint` de la fila
+    /// —distinguible por el nombre con el que se insertó—, y la prueba vuelve a leer cada
+    /// repositorio para comprobar que le tocó el suyo.
+    fn medidor_segun_el_destino(
+        acceso: &Acceso,
+        _barras: BarrasDelMotor,
+    ) -> Result<LosBytesUnicosDelDestino, crate::rustic::Error> {
+        if acceso.endpoint.contains("espacio-mudo") {
+            Err(crate::rustic::Error::DestinoNoAlcanzable {
+                destino: acceso.nombre_del_destino(),
+                motivo: "prueba: el destino de la métrica no contesta".to_owned(),
+            })
+        } else {
+            Ok(LosBytesUnicosDelDestino::BytesUnicos(4242))
+        }
+    }
+
+    /// Inserta una fila de repositorio **directamente** en la base, sin pasar por el alta.
+    ///
+    /// El alta del borde valida el `endpoint` antes de escribir —un enlace de bucle local se
+    /// rechaza siempre— y además pone el destino en marcha. Las pruebas de la métrica
+    /// necesitan filas cuyos destinos son mudos o no existen, así que la fila entra por la
+    /// capa de acceso: es el mismo `INSERT` que escribiría el alta, sin el juicio del borde
+    /// ni la puesta en marcha.
+    async fn fila_directa(db: &EstadoDeBase, nombre: &str, endpoint: &str) -> Repositorio {
+        let alta = AltaDeRepositorio {
+            name: nombre.to_owned(),
+            endpoint: endpoint.to_owned(),
+            bucket: format!("cubo-{nombre}"),
+            region: "eu-west-1".to_owned(),
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".to_owned(),
+            secret_access_key: SecretString::new("secreto-de-la-fila-directa".to_owned()),
+            passphrase: SecretString::new(PASSPHRASE_DE_PRUEBA.to_owned()),
+        };
+
+        db.repositorios
+            .alta(alta)
+            .await
+            .expect("la fila directa se escribe en la base de la prueba")
+    }
+
+    /// La métrica del espacio se sirve por repositorio como bytes únicos.
+    ///
+    /// Cubre `api-resources`, escenario «El espacio de un repositorio se sirve como bytes
+    /// únicos». El alta va por el camino normal —que con el abridor local **conecta** con el
+    /// repositorio ya sembrado en vez de inicializar otro— y la métrica que contesta la ruta
+    /// es la del contenido **deduplicado**: dos instantáneas con el mismo árbol comparten
+    /// blobs, así que la cifra tiene que caber en lo que ocupa una copia y no en lo que las
+    /// dos declaran procesar.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn el_espacio_de_un_repositorio_se_sirve_como_bytes_unicos() {
+        const UNA_COPIA: usize = 128 * 1024;
+
+        let (directorio, pool, clave) = base_con_clave().await;
+
+        // El destino se siembra **antes** del alta, y la passphrase del alta es la de la
+        // siembra: el abridor de las pruebas abre el repositorio que ya está, y una que no
+        // abra sería un `400` de passphrase.
+        let endpoint = destino_local_de_prueba("repo-espacio-uno");
+        let ruta = ruta_del_endpoint(&endpoint);
+        let contenido = vec![b'x'; UNA_COPIA];
+        let siembra = sembrar_snapshots_con_contenido(
+            &ruta,
+            PASSPHRASE_DE_PRUEBA,
+            &["2026-01-01T10:00:00Z", "2026-01-02T10:00:00Z"],
+            &contenido,
+        );
+
+        let estado = estado_de_prueba_con_medidor(
+            config_con_dsn(&directorio.dsn()),
+            EstadoDeBase::nuevo(pool, clave),
+            medidor_local,
+        );
+        let router = api_router(estado);
+
+        let cuerpo = serde_json::json!({
+            "name": "repo-espacio-uno",
+            "endpoint": endpoint,
+            "bucket": "cubo-repo-espacio-uno",
+            "region": "eu-west-1",
+            "access_key_id": "AKIAIOSFODNN7EXAMPLE",
+            "secret_access_key": "AKIAIOSFODNN7EXAMPLE-secreto-de-prueba",
+            "passphrase": PASSPHRASE_DE_PRUEBA,
+        });
+
+        let respuesta = post_json(router.clone(), "/api/v1/repositories", &cuerpo).await;
+        assert_eq!(
+            respuesta.status(),
+            StatusCode::CREATED,
+            "el alta tiene que contestar 201 antes de poder pedir la métrica"
+        );
+
+        let id = body_json(respuesta).await["data"]["id"]
+            .as_str()
+            .expect("el alta devuelve el identificador que generó la capa de acceso")
+            .to_owned();
+
+        let respuesta = get(router.clone(), &format!("/api/v1/repositories/{id}/space")).await;
+        assert_eq!(
+            respuesta.status(),
+            StatusCode::OK,
+            "la métrica de un repositorio sembrado contesta 200"
+        );
+
+        let cuerpo = body_json(respuesta).await;
+        assert_eq!(
+            cuerpo["status"], 200,
+            "la envoltura del §5 repite el código en `status`: {cuerpo}"
+        );
+
+        let cifra = cuerpo["data"]["unique_bytes"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("la envoltura lleva `unique_bytes` en el dato: {cuerpo}"));
+
+        assert!(
+            cifra > 0,
+            "hay contenido referenciado: la cifra no puede ser cero, y salió {cifra}"
+        );
+
+        // La suma del tamaño lógico: lo que cada instantánea declara haber procesado. Las
+        // dos comparten el árbol, así que la suma cuenta el contenido dos veces, y la cifra
+        // empaquetada de lo **usado** no puede llegar a ella.
+        let suma_logica: u64 = siembra
+            .identificadores
+            .iter()
+            .map(|identificador| {
+                snapshot_guardado(&ruta, PASSPHRASE_DE_PRUEBA, identificador)
+                    .summary
+                    .expect("la instantánea sembrada lleva su resumen")
+                    .total_bytes_processed
+            })
+            .sum();
+
+        assert!(
+            cifra < suma_logica,
+            "dos instantáneas con el mismo árbol comparten blobs: la cifra ({cifra}) tiene que \
+             ser menor que la suma del tamaño lógico ({suma_logica})"
+        );
+    }
+
+    /// Un identificador que no es un UUID contesta `400` nombrando el campo.
+    ///
+    /// Cubre `api-resources`, escenario «Un identificador que no es un UUID contesta 400
+    /// nombrando el campo». El motivo nombra `id` y **no repite el valor**: el segmento de la
+    /// ruta llegó por el cable, y la regla de la casa es que un `400` diga qué campo está mal
+    /// sin devolver lo que traía.
+    #[tokio::test]
+    async fn un_identificador_que_no_es_un_uuid_contesta_400_nombrando_el_campo() {
+        let router = api_router(estado_desarrollo().await);
+
+        let respuesta = get(router, "/api/v1/repositories/no-es-un-uuid/space").await;
+        let status = respuesta.status();
+        let cuerpo = body_json(respuesta).await;
+
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "un identificador sin forma de UUID contesta 400; contestó {status} con {cuerpo}"
+        );
+        assert_eq!(
+            cuerpo["status"], 400,
+            "la envoltura del §5 repite el código en `status`: {cuerpo}"
+        );
+
+        let mensaje = cuerpo["message"]
+            .as_str()
+            .expect("el 400 lleva su motivo en la envoltura: {cuerpo}");
+
+        assert!(
+            mensaje.contains("id"),
+            "el motivo tiene que nombrar el campo `id`: {mensaje}"
+        );
+        assert!(
+            !mensaje.contains("no-es-un-uuid"),
+            "el motivo no puede repetir el valor recibido: {mensaje}"
+        );
+    }
+
+    /// Un repositorio que no existe contesta `404` **antes de tocar el almacenamiento**.
+    ///
+    /// Cubre `api-resources`, escenario «Un repositorio que no existe contesta 404 antes de
+    /// tocar el almacenamiento». Un repositorio inventado no cuesta una apertura: la fila se
+    /// busca primero, y el medidor —que es quien hablaría con el destino— **no llega a
+    /// llamarse**. Se distingue el `404` de la fila del `404` de una ruta que no está por el
+    /// texto de la envoltura, que es el que el panel pinta.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn un_repositorio_inexistente_contesta_404_sin_abrir_el_destino() {
+        let (directorio, pool, clave) = base_con_clave().await;
+
+        let estado = estado_de_prueba_con_medidor(
+            config_con_dsn(&directorio.dsn()),
+            EstadoDeBase::nuevo(pool, clave),
+            medidor_que_no_debe_llamarse,
+        );
+        let router = api_router(estado);
+
+        // Un UUID bien formado que no corresponde a ninguna fila: el `404` lo decide la
+        // ausencia de la fila y no el rechazo del identificador, que sería otro caso.
+        let id = Uuid::new_v4().to_string();
+
+        let respuesta = get(router, &format!("/api/v1/repositories/{id}/space")).await;
+        let status = respuesta.status();
+        let cuerpo = body_json(respuesta).await;
+
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "una fila que no existe contesta 404; contestó {status} con {cuerpo}"
+        );
+        assert_eq!(
+            cuerpo["status"], 404,
+            "la envoltura del §5 repite el código en `status`: {cuerpo}"
+        );
+
+        let mensaje = cuerpo["message"]
+            .as_str()
+            .expect("el 404 lleva su motivo en la envoltura: {cuerpo}");
+
+        assert!(
+            mensaje.contains("no existe ningún repositorio"),
+            "el `404` tiene que ser el de la fila y no el de una ruta que no está: {mensaje}"
+        );
+
+        assert_eq!(
+            MEDICIONES_INDEBIDAS.load(Ordering::SeqCst),
+            0,
+            "el medidor se llamó para una fila que no existe: la fila no se miró antes de \
+             hablar con el destino"
+        );
+    }
+
+    /// Un destino que no responde contesta `502` **dentro del plazo del tope**.
+    ///
+    /// Cubre `api-resources`, escenario «Un destino que no responde contesta 502 en un plazo
+    /// acotado». Aquí el medidor es el de **producción** —el que construye el backend de S3 y
+    /// pone el tope de Kesto— y el destino es el oyente que acepta la conexión y no contesta:
+    /// la petición tiene que volver con `502` antes de que el tope se pase, y no quedarse
+    /// esperando sin fin. La fila entra directamente en la base porque el borde rechazaría un
+    /// enlace de bucle local.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn un_destino_mudo_contesta_502_dentro_del_plazo_del_tope() {
+        let (directorio, pool, clave) = base_con_clave().await;
+
+        let estado_db = EstadoDeBase::nuevo(pool, clave);
+        let endpoint = destino_de_s3_que_se_traga_la_peticion();
+        let fila = fila_directa(&estado_db, "repo-espacio-mudo-s3", &endpoint).await;
+
+        // Sin inyección de medidor: el de producción es el que lleva el tope, que es lo que
+        // la prueba mide.
+        let router = api_router(estado_de_prueba(
+            config_con_dsn(&directorio.dsn()),
+            estado_db,
+        ));
+
+        let empezado = std::time::Instant::now();
+        let respuesta = get(
+            router,
+            &format!("/api/v1/repositories/{}/space", fila.id.hyphenated()),
+        )
+        .await;
+        let tardado = empezado.elapsed();
+
+        let status = respuesta.status();
+        let cuerpo = body_json(respuesta).await;
+
+        assert_eq!(
+            status,
+            StatusCode::BAD_GATEWAY,
+            "un destino que no contesta contesta 502 como el listado de snapshots; contestó \
+             {status} con {cuerpo}"
+        );
+        assert_eq!(
+            cuerpo["status"], 502,
+            "la envoltura del §5 repite el código en `status`: {cuerpo}"
+        );
+        assert!(
+            tardado < std::time::Duration::from_secs(12),
+            "la petición no está acotada por el tope del destino: tardó {tardado:?}"
+        );
+    }
+
+    /// Un destino sin repositorio contesta `0` y **queda intacto**.
+    ///
+    /// Cubre `api-resources`, escenario «Un destino sin repositorio contesta cero y queda
+    /// intacto». La fila entra directamente en la base —el alta pondría el destino en
+    /// marcha—, y la lectura que devuelva un cero no puede haber inicializado nada: un `GET`
+    /// de métrica no crea repositorios por donde pasa.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn un_destino_sin_repositorio_contesta_cero_y_queda_intacto() {
+        let (directorio, pool, clave) = base_con_clave().await;
+
+        let estado_db = EstadoDeBase::nuevo(pool, clave);
+        let endpoint = destino_local_de_prueba("repo-espacio-cero");
+        let fila = fila_directa(&estado_db, "repo-espacio-cero", &endpoint).await;
+
+        // El destino existe y está vacío —un cubo sin repositorio—: `destino_local_de_prueba`
+        // crea el directorio de la prueba pero no el del destino, y aquí es la prueba quien lo
+        // deja en pie para que «sin repositorio» no sea «sin destino».
+        let ruta = ruta_del_endpoint(&endpoint);
+        std::fs::create_dir_all(&ruta).expect("el destino vacío se crea");
+
+        let router = api_router(estado_de_prueba_con_medidor(
+            config_con_dsn(&directorio.dsn()),
+            estado_db,
+            medidor_local,
+        ));
+
+        let respuesta = get(
+            router,
+            &format!("/api/v1/repositories/{}/space", fila.id.hyphenated()),
+        )
+        .await;
+        let status = respuesta.status();
+        let cuerpo = body_json(respuesta).await;
+
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "un destino sin repositorio no es un fallo: contestó {status} con {cuerpo}"
+        );
+        assert_eq!(
+            cuerpo["data"]["unique_bytes"], 0,
+            "un destino sin repositorio vale cero bytes únicos: {cuerpo}"
+        );
+
+        // Y el destino queda como estaba: sin configuración, sin claves, sin nada. La lectura
+        // que inicializara habría dejado un repositorio recién creado donde no lo había.
+        let dejado = std::fs::read_dir(&ruta)
+            .expect("el destino de la prueba existe")
+            .map(|entrada| entrada.expect("cada entrada se lee").file_name())
+            .collect::<Vec<_>>();
+
+        assert!(
+            dejado.is_empty(),
+            "la lectura inicializó el destino: hay {dejado:?} donde no había nada"
+        );
+    }
+
+    /// La métrica de cada repositorio no se mezcla con la de los demás.
+    ///
+    /// Cubre `api-resources`, escenario «La métrica de cada repositorio no se mezcla con la
+    /// de los demás». Dos repositorios con destinos distintos: el sano contesta su cifra y
+    /// el mudo contesta `502`, y **repetir** la petición del sano después del fallo del mudo
+    /// devuelve la misma cifra —el fallo de uno no altera la métrica del otro.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn la_metrica_de_cada_repositorio_no_se_mezcla_con_la_de_los_demas() {
+        let (directorio, pool, clave) = base_con_clave().await;
+
+        let estado_db = EstadoDeBase::nuevo(pool, clave);
+        let sano = fila_directa(
+            &estado_db,
+            "repo-espacio-sano",
+            &destino_local_de_prueba("repo-espacio-sano"),
+        )
+        .await;
+        let mudo = fila_directa(
+            &estado_db,
+            "repo-espacio-mudo",
+            &destino_local_de_prueba("repo-espacio-mudo"),
+        )
+        .await;
+
+        let router = api_router(estado_de_prueba_con_medidor(
+            config_con_dsn(&directorio.dsn()),
+            estado_db,
+            medidor_segun_el_destino,
+        ));
+
+        let respuesta_sano = get(
+            router.clone(),
+            &format!("/api/v1/repositories/{}/space", sano.id.hyphenated()),
+        )
+        .await;
+        assert_eq!(
+            respuesta_sano.status(),
+            StatusCode::OK,
+            "el repositorio sano contesta su cifra"
+        );
+        let cifra = body_json(respuesta_sano).await["data"]["unique_bytes"]
+            .as_u64()
+            .expect("la envoltura del sano lleva `unique_bytes`");
+
+        let respuesta_mudo = get(
+            router.clone(),
+            &format!("/api/v1/repositories/{}/space", mudo.id.hyphenated()),
+        )
+        .await;
+        assert_eq!(
+            respuesta_mudo.status(),
+            StatusCode::BAD_GATEWAY,
+            "el destino mudo contesta 502 y no arrastra al sano"
+        );
+
+        let respuesta_sano_de_nuevo = get(
+            router,
+            &format!("/api/v1/repositories/{}/space", sano.id.hyphenated()),
+        )
+        .await;
+        assert_eq!(
+            respuesta_sano_de_nuevo.status(),
+            StatusCode::OK,
+            "el sano sigue contestando después del fallo del mudo"
+        );
+        let cifra_de_nuevo = body_json(respuesta_sano_de_nuevo).await["data"]["unique_bytes"]
+            .as_u64()
+            .expect("la envoltura del sano lleva `unique_bytes`");
+
+        assert_eq!(
+            cifra, cifra_de_nuevo,
+            "el fallo del mudo alteró la cifra del sano: {cifra} pasó a {cifra_de_nuevo}"
         );
     }
 }
