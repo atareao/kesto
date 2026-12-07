@@ -101,6 +101,22 @@ export interface SaludComprobada {
   health_detail: string | null
 }
 
+/**
+ * Lectura: `GET /api/v1/repositories/{id}/space` — los bytes únicos que ocupa
+ * **ese** repositorio en S3: el contenido deduplicado que sus instantáneas
+ * tienen referenciado, medido con la estadística del plan de purga que ya usa
+ * la retención.
+ *
+ * Un destino sin repositorio no es un error: el `GET` es una lectura que no
+ * inicializa el destino, así que el backend contesta `unique_bytes` en `0`. Y
+ * el desfase con el cubo real es a la baja y transitorio: los blobs huérfanos
+ * pendientes de purga no cuentan aquí.
+ */
+export interface EspacioEnS3DelRepositorio {
+  /** Tamaño empaquetado —ya comprimido y cifrado— del contenido en uso. */
+  unique_bytes: number
+}
+
 /** Lectura: `GET /api/v1/repositories` y `GET /api/v1/repositories/{id}`. */
 export interface Repository {
   id: string

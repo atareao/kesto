@@ -1,7 +1,7 @@
 import { render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { instalarFetchFalso } from '../../../tests/fetchDePrueba'
-import { repositorio, snapshot, tarea } from '../../../tests/fixtures'
+import { repositorio, tarea } from '../../../tests/fixtures'
 import { TarjetasDeResumen } from './TarjetasDeResumen'
 
 function montar() {
@@ -24,8 +24,8 @@ afterEach(() => {
 })
 
 describe('TarjetasDeResumen', () => {
-  it('cuenta dos repositorios, las tareas activas y suma el espacio', async () => {
-    instalarFetchFalso(({ ruta, url }) => {
+  it('cuenta dos repositorios, las tareas activas y suma los bytes únicos', async () => {
+    instalarFetchFalso(({ ruta }) => {
       if (ruta === '/api/v1/repositories') {
         return { status: 200, data: [repositorio({ id: 'r1' }), repositorio({ id: 'r2' })] }
       }
@@ -35,18 +35,11 @@ describe('TarjetasDeResumen', () => {
           data: [tarea({ id: 'j1' }), tarea({ id: 'j2' }), tarea({ id: 'j3', enabled: false })],
         }
       }
-      if (ruta === '/api/v1/snapshots') {
-        const id = new URL(url, 'http://localhost').searchParams.get('repository_id')
-        return {
-          status: 200,
-          data: {
-            snapshots:
-              id === 'r1'
-                ? [snapshot({ id: 's1', bytes: 3 * 1024 })]
-                : [snapshot({ id: 's2', bytes: 5 * 1024 })],
-            total: 1,
-          },
-        }
+      if (ruta === '/api/v1/repositories/r1/space') {
+        return { status: 200, data: { unique_bytes: 3 * 1024 } }
+      }
+      if (ruta === '/api/v1/repositories/r2/space') {
+        return { status: 200, data: { unique_bytes: 5 * 1024 } }
       }
       throw new Error(`ruta inesperada: ${ruta}`)
     })
@@ -59,22 +52,19 @@ describe('TarjetasDeResumen', () => {
     expect(within(screen.getByTestId('tarjeta-espacio')).getByText('8 KiB')).toBeInTheDocument()
   })
 
-  it('con un listado recortado la cifra se presenta como mínimo', async () => {
-    instalarFetchFalso(({ ruta, url }) => {
+  it('un repositorio sin copias vale cero y no declara mínimo ni aviso', async () => {
+    instalarFetchFalso(({ ruta }) => {
       if (ruta === '/api/v1/repositories') {
         return { status: 200, data: [repositorio({ id: 'r1' }), repositorio({ id: 'r2' })] }
       }
       if (ruta === '/api/v1/jobs') return { status: 200, data: [] }
-      if (ruta === '/api/v1/snapshots') {
-        const id = new URL(url, 'http://localhost').searchParams.get('repository_id')
-        return {
-          status: 200,
-          data: {
-            snapshots: [snapshot({ id: `s-${id}`, bytes: 1024 })],
-            truncated: false,
-            total: id === 'r2' ? 500 : 1,
-          },
-        }
+      // El destino de r1 todavía no tiene repositorio: la métrica es una lectura
+      // que no lo inicializa y el backend contesta cero, no un error.
+      if (ruta === '/api/v1/repositories/r1/space') {
+        return { status: 200, data: { unique_bytes: 0 } }
+      }
+      if (ruta === '/api/v1/repositories/r2/space') {
+        return { status: 200, data: { unique_bytes: 2 * 1024 } }
       }
       throw new Error(`ruta inesperada: ${ruta}`)
     })
@@ -82,8 +72,10 @@ describe('TarjetasDeResumen', () => {
     montar()
 
     const tarjeta = await screen.findByTestId('tarjeta-espacio')
-    expect(within(tarjeta).getByText(/al menos/i)).toBeInTheDocument()
-    expect(within(tarjeta).queryByText(/^Espacio en S3$/)).not.toBeInTheDocument()
+    expect(await within(tarjeta).findByText('2 KiB')).toBeInTheDocument()
+    expect(within(tarjeta).getByText(/^Espacio en S3$/)).toBeInTheDocument()
+    expect(within(tarjeta).queryByText(/al menos/i)).not.toBeInTheDocument()
+    expect(screen.queryByTestId('aviso-de-repositorios-caidos')).not.toBeInTheDocument()
   })
 })
 
@@ -94,7 +86,7 @@ describe('TarjetasDeResumen', () => {
  */
 describe('TarjetasDeResumen — un repositorio caído no colapsa el resumen', () => {
   it('conserva las cifras que no dependen del S3 y nombra el repositorio que falla', async () => {
-    instalarFetchFalso(({ ruta, url }) => {
+    instalarFetchFalso(({ ruta }) => {
       if (ruta === '/api/v1/repositories') {
         return {
           status: 200,
@@ -107,10 +99,11 @@ describe('TarjetasDeResumen — un repositorio caído no colapsa el resumen', ()
           data: [tarea({ id: 'j1' }), tarea({ id: 'j2' }), tarea({ id: 'j3', enabled: false })],
         }
       }
-      if (ruta === '/api/v1/snapshots') {
-        const id = new URL(url, 'http://localhost').searchParams.get('repository_id')
-        if (id === 'r2') return { status: 503, message: 'el repositorio no responde' }
-        return { status: 200, data: { snapshots: [snapshot({ id: 's1', bytes: 2048 })], total: 1, truncated: false } }
+      if (ruta === '/api/v1/repositories/r1/space') {
+        return { status: 200, data: { unique_bytes: 2048 } }
+      }
+      if (ruta === '/api/v1/repositories/r2/space') {
+        return { status: 503, message: 'el repositorio no responde' }
       }
       throw new Error(`ruta inesperada: ${ruta}`)
     })
@@ -139,7 +132,9 @@ describe('TarjetasDeResumen — un repositorio caído no colapsa el resumen', ()
         return { status: 200, data: [repositorio({ id: 'r1', name: 'caido' })] }
       }
       if (ruta === '/api/v1/jobs') return { status: 200, data: [] }
-      if (ruta === '/api/v1/snapshots') return { status: 503, message: 'el repositorio no responde' }
+      if (ruta === '/api/v1/repositories/r1/space') {
+        return { status: 503, message: 'el repositorio no responde' }
+      }
       throw new Error(`ruta inesperada: ${ruta}`)
     })
 
@@ -155,14 +150,14 @@ describe('TarjetasDeResumen — un repositorio caído no colapsa el resumen', ()
     expect(within(screen.getByTestId('tarjeta-espacio')).getByText(/al menos/i)).toBeInTheDocument()
   })
 
-  it('con todos los repositorios sanos no aparece ningún aviso y la suma es el total', async () => {
+  it('con todos los repositorios sanos no aparece ningún aviso y la cifra es el total', async () => {
     instalarFetchFalso(({ ruta }) => {
       if (ruta === '/api/v1/repositories') {
         return { status: 200, data: [repositorio({ id: 'r1', name: 'sano' })] }
       }
       if (ruta === '/api/v1/jobs') return { status: 200, data: [] }
-      if (ruta === '/api/v1/snapshots') {
-        return { status: 200, data: { snapshots: [snapshot({ id: 's1', bytes: 1024 })], total: 1, truncated: false } }
+      if (ruta === '/api/v1/repositories/r1/space') {
+        return { status: 200, data: { unique_bytes: 1024 } }
       }
       throw new Error(`ruta inesperada: ${ruta}`)
     })
@@ -172,6 +167,7 @@ describe('TarjetasDeResumen — un repositorio caído no colapsa el resumen', ()
     const tarjeta = await screen.findByTestId('tarjeta-espacio')
     expect(await within(tarjeta).findByText('1 KiB')).toBeInTheDocument()
     expect(within(tarjeta).getByText(/^Espacio en S3$/)).toBeInTheDocument()
+    expect(within(tarjeta).queryByText(/al menos/i)).not.toBeInTheDocument()
     expect(screen.queryByTestId('aviso-de-repositorios-caidos')).not.toBeInTheDocument()
   })
 
@@ -181,8 +177,8 @@ describe('TarjetasDeResumen — un repositorio caído no colapsa el resumen', ()
         return { status: 200, data: [repositorio({ id: 'r1', name: 'sano' })] }
       }
       if (ruta === '/api/v1/jobs') return { status: 200, data: [] }
-      // El listado nunca resuelve: la tarjeta de espacio se queda cargando.
-      if (ruta === '/api/v1/snapshots') return new Promise<never>(() => {})
+      // La métrica nunca resuelve: la tarjeta de espacio se queda cargando.
+      if (ruta === '/api/v1/repositories/r1/space') return new Promise<never>(() => {})
       throw new Error(`ruta inesperada: ${ruta}`)
     })
 

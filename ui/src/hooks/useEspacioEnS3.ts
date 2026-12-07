@@ -1,5 +1,5 @@
 import { useQueries, useQueryClient } from '@tanstack/react-query'
-import { listarSnapshots } from '../api/snapshots'
+import { pedirEspacioEnS3 } from '../api/repositorios'
 import type { Repository } from '../services/api/types'
 import { claves } from './claves'
 import { REINTENTOS_DE_S3 } from './useSnapshots'
@@ -13,14 +13,18 @@ import { REINTENTOS_DE_S3 } from './useSnapshots'
  * limitarse a **nombrar** el fallo, en vez de colapsar el resumen entero.
  */
 export interface EspacioEnS3 {
-  /** Suma de los `bytes` de las instantáneas que **sí** se pudieron leer. */
+  /**
+   * Suma de los bytes **únicos** —el contenido deduplicado— de los repositorios
+   * que **sí** se pudieron leer. Ya no es la suma lógica de las instantáneas:
+   * esa la mide el explorador, no esta métrica.
+   */
   bytes: number
   /**
-   * ¿La cifra es un **mínimo**? Es `true` cuando algún repositorio tiene más
-   * instantáneas que las que se contaron —`truncated`, o `snapshots.length <
-   * total`— **o** cuando algún repositorio no se pudo leer: en los dos casos la
-   * suma es parcial y presentarla como total sería mentir. Es la **única**
-   * expresión de «mínimo»: el consumidor no vuelve a combinar condiciones.
+   * ¿La cifra es un **mínimo**? Es `true` **solo** cuando algún repositorio no
+   * se pudo leer: la métrica del backend no pagina, así que ya no hay recorte
+   * que declarar —un destino que contesta vale su cifra exacta, `0` incluido—.
+   * Es la **única** expresión de «mínimo»: el consumidor no vuelve a combinar
+   * condiciones.
    */
   esMinimo: boolean
   /**
@@ -29,7 +33,7 @@ export interface EspacioEnS3 {
    * sin sustituir el resumen por un error global.
    */
   repositoriosCaidos: string[]
-  /** ¿Queda todavía algún listado en vuelo? */
+  /** ¿Queda todavía alguna métrica en vuelo? */
   cargando: boolean
   /**
    * Vuelve a pedir el espacio de **todos** los repositorios. Es la acción del
@@ -39,11 +43,14 @@ export interface EspacioEnS3 {
 }
 
 /**
- * Suma el espacio de las instantáneas de **todos** los repositorios.
+ * Suma el espacio en S3 de **todos** los repositorios, con la métrica propia
+ * `GET /api/v1/repositories/{id}/space`.
  *
  * Se pide una consulta por repositorio con `useQueries` —no un bucle de hooks—
- * y cada una se cachea con su propia clave, así que volver al Dashboard no
- * repite las peticiones que ya están frescas. Cada consulta acota su reintento
+ * y cada una se cachea con su clave propia (`claves.espacio`, por
+ * `repositorio.id`): volver al Dashboard no repite las peticiones que ya están
+ * frescas, y la entrada de caché ya no es un listado de instantáneas que el
+ * explorador pudiera compartir. Cada consulta acota su reintento
  * (`REINTENTOS_DE_S3`): un repositorio mudo tiene que acabar en error, no en un
  * «cargando» sin fin.
  *
@@ -51,29 +58,23 @@ export interface EspacioEnS3 {
  * propio (`services/api/client.ts` no impone un timeout y el `AbortSignal` que
  * recibe no lo trae), así que `retry: false` solo acota los **reintentos**, no
  * la **espera**. Que una petición que nunca resuelve deje de ser «cargando»
- * depende del **backend**: Kesto corta el listado a los 10 s (`TOPE_DEL_DESTINO`
- * del motor de rustic), y ese corte es lo que hace rechazar el `fetch` y llegar
- * aquí el error. Si algún día el backend dejara de acotar el destino, esta vista
- * se quedaría en `cargando` para siempre: la garantía no vive en este hook.
+ * depende del **backend**: Kesto corta la métrica a los 10 s
+ * (`TOPE_DEL_DESTINO` del motor de rustic) y ese corte es lo que hace rechazar
+ * el `fetch` y llegar aquí el error. Si algún día el backend dejara de acotar
+ * el destino, esta vista se quedaría en `cargando` para siempre: la garantía no
+ * vive en este hook.
  */
 export function useEspacioEnS3(repositorios: readonly Repository[]): EspacioEnS3 {
   const cliente = useQueryClient()
   const consultas = useQueries({
     queries: repositorios.map((repositorio) => ({
-      // La clave registra el `limit` que pide el `queryFn`, no un objeto vacío:
-      // si no, la caché diría que la misma entrada es un listado cualquiera y
-      // dos `limit` distintos compartirían clave.
-      queryKey: claves.snapshots(repositorio.id, { limit: 200 }),
-      // Se pide el tope del contrato (200) de una vez: este resumen suma los
-      // `bytes` de **todas** las instantáneas que puede leer, no una página.
-      queryFn: ({ signal }: { signal: AbortSignal }) =>
-        listarSnapshots(repositorio.id, { limit: 200 }, signal),
+      queryKey: claves.espacio(repositorio.id),
+      queryFn: ({ signal }: { signal: AbortSignal }) => pedirEspacioEnS3(repositorio.id, signal),
       retry: REINTENTOS_DE_S3,
     })),
   })
 
   let bytes = 0
-  let parcial = false
   let cargando = false
   const repositoriosCaidos: string[] = []
 
@@ -82,42 +83,33 @@ export function useEspacioEnS3(repositorios: readonly Repository[]): EspacioEnS3
 
     if (consulta.error !== null && consulta.error !== undefined) {
       // El nombre sale del repositorio que pidió la consulta: `useQueries`
-      // conserva el orden del listado, así que el índice es el suyo.
+      // conserva el orden del listado, así que el índice es el suyo y los caídos
+      // quedan nombrados en el orden del listado, no en el del fallo.
       const repositorio = repositorios[indice]
       if (repositorio !== undefined) repositoriosCaidos.push(repositorio.name)
     }
 
     if (consulta.data === undefined) return
 
-    // Si la página recibida no cubre todo el repositorio, la suma es parcial:
-    // hay más instantáneas de las que se han podido leer. No se piden más —eso
-    // sería paginar— ni se pide un segundo listado: se declara el mínimo.
-    //
-    // `truncated` es la señal **explícita** del backend y se mira aparte: la
-    // comparación por sí sola presupone que la guarda del listado sigue por
-    // encima del `limit: 200` de aquí. Con una página completa y
-    // `truncated: true` —`snapshots.length === total`— la comparación no ve
-    // nada, y la bandera significa exactamente eso: «la suma es parcial, la
-    // cifra es un mínimo».
-    parcial =
-      parcial ||
-      consulta.data.truncated ||
-      consulta.data.snapshots.length < consulta.data.total
-    for (const instantanea of consulta.data.snapshots) bytes += instantanea.bytes
+    // Un destino sin repositorio no es un fallo: el backend contesta la métrica
+    // con `unique_bytes: 0` y aquí vale cero, como cualquier cifra leída.
+    bytes += consulta.data.unique_bytes
   })
 
   return {
     bytes,
-    // Una sola expresión de «mínimo»: el listado no cubre el total **o** un
-    // repositorio ilegible. En los dos casos la suma es parcial, nunca el total.
-    esMinimo: parcial || repositoriosCaidos.length > 0,
+    // Una sola expresión de «mínimo»: un repositorio ilegible. La métrica no
+    // pagina, así que no hay recorte que declarar; solo el fallo deja la suma
+    // parcial, y la cifra de los que sí respondieron no se pierde.
+    esMinimo: repositoriosCaidos.length > 0,
     repositoriosCaidos,
     cargando,
     reintentar: () => {
       for (const repositorio of repositorios) {
-        // Prefijo de array, no la clave completa: así alcanza cualquier variante
-        // de filtros de ese repositorio —incluida la del `limit: 200` de aquí—.
-        void cliente.invalidateQueries({ queryKey: ['snapshots', repositorio.id] })
+        // Prefijo de array, no una clave reconstruida: alcanza la clave de aquí
+        // —`['espacio', id]`— y cualquier variante futura de ese repositorio,
+        // aunque la clave cambie de forma.
+        void cliente.invalidateQueries({ queryKey: ['espacio', repositorio.id] })
       }
     },
   }
