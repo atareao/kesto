@@ -41,8 +41,8 @@ pub use origen::{
 };
 pub use progreso::{AvisoDeProgreso, BarrasDelMotor};
 pub use repositorio::{
-    Acceso, Copia, CopiaHecha, LoQueContestaElDestino, PuestaEnMarcha, Repositorio,
-    ResumenDeSnapshot, salud_del_repositorio,
+    Acceso, Copia, CopiaHecha, LoQueContestaElDestino, LosBytesUnicosDelDestino, PuestaEnMarcha,
+    Repositorio, ResumenDeSnapshot, bytes_unicos_del_repositorio, salud_del_repositorio,
 };
 pub use retencion::{InformeDeRetencion, Retencion};
 
@@ -72,3 +72,9 @@ pub(crate) use repositorio::poner_en_marcha_con;
 // directorio del sistema de ficheros, y un reexport sin uso sería un aviso de import.
 #[cfg(test)]
 pub(crate) use repositorio::salud_del_repositorio_con;
+
+// El gancho de las pruebas para medir los bytes únicos de un repositorio **local**. Va detrás de
+// `cfg(test)` por la misma razón que los dos anteriores: en producción la métrica va contra S3,
+// y un reexport sin uso sería un aviso de import.
+#[cfg(test)]
+pub(crate) use repositorio::bytes_unicos_del_repositorio_con;

@@ -19,12 +19,12 @@ function nombrarRepositorios(nombres: readonly string[]): string {
  * Las tres tarjetas del Dashboard: repositorios, tareas activas y espacio
  * consumido en S3.
  *
- * El espacio es la suma de los `bytes` de las instantáneas de **todos** los
- * repositorios. La cifra se presenta como **mínimo** —«al menos»— cuando algún
- * repositorio tiene más instantáneas que las que se contaron
- * (`snapshots.length < total`) **o** cuando algún repositorio no se pudo leer:
- * en los dos casos la suma es parcial y darla como total sería mentir con un
- * número.
+ * El espacio es la suma de los **bytes únicos** de todos los repositorios —la
+ * métrica física `GET /api/v1/repositories/{id}/space`, no el tamaño lógico de
+ * las instantáneas, que sobrestimaba lo gastado—. La cifra se presenta como
+ * **mínimo** —«al menos»— cuando algún repositorio no se pudo leer: la métrica
+ * no pagina, así que un destino que contesta vale su cifra exacta y solo el
+ * fallo deja la suma parcial.
  *
  * El resumen **no es todo-o-nada**: el fallo de un repositorio no borra la
  * información de los demás. Las cifras que no dependen del S3 se siguen

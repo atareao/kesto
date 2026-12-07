@@ -6,7 +6,7 @@ import { NOMBRE_DEL_EVENTO } from '../services/useEventStream'
 import { instalarFetchFalso } from '../../tests/fetchDePrueba'
 import type { LlamadaDePrueba, ManejadorDeFetch, RespuestaSimulada } from '../../tests/fetchDePrueba'
 import type { Repository } from '../services/api/types'
-import { ejecucion, repositorio, snapshot, tarea, target } from '../../tests/fixtures'
+import { ejecucion, repositorio, tarea, target } from '../../tests/fixtures'
 import Dashboard from './dashboard'
 
 function montar() {
@@ -29,7 +29,7 @@ function filaDe(nombre: string): HTMLElement {
 }
 
 /** Las rutas que pide el Dashboard; el repositorio 1 llega con salud anotada. */
-const manejadorBase: ManejadorDeFetch = ({ ruta, url }) => {
+const manejadorBase: ManejadorDeFetch = ({ ruta }) => {
   if (ruta === '/api/v1/repositories') {
     return {
       status: 200,
@@ -70,16 +70,15 @@ const manejadorBase: ManejadorDeFetch = ({ ruta, url }) => {
       data: { executions: [ejecucion({ id: 'e1', job_id: 'j1', status: 'success' })], total: 1 },
     }
   }
-  if (ruta === '/api/v1/snapshots') {
-    const id = new URL(url, 'http://localhost').searchParams.get('repository_id')
-    return {
-      status: 200,
-      data: {
-        snapshots: [snapshot({ id: `s-${id}`, bytes: 4 * 1024 })],
-        truncated: false,
-        total: id === 'r2' ? 500 : 1,
-      },
-    }
+  if (ruta === '/api/v1/repositories/r1/space') {
+    return { status: 200, data: { unique_bytes: 4 * 1024 } }
+  }
+  // El destino de r2 no responde: la métrica acaba en error y la cifra del
+  // resumen se declara «al menos» con el aviso que nombra a `s3-dos` — el
+  // equivalente, bajo el contrato nuevo, del recortado que antes daba
+  // `total: 500` en el listado de instantáneas.
+  if (ruta === '/api/v1/repositories/r2/space') {
+    return { status: 503, message: 'el repositorio no responde' }
   }
   throw new Error(`ruta inesperada: ${ruta}`)
 }
@@ -205,8 +204,12 @@ describe('Dashboard', () => {
     expect(await screen.findByTestId('tarjeta-repositorios')).toBeInTheDocument()
     expect(within(screen.getByTestId('tarjeta-repositorios')).getByText('2')).toBeInTheDocument()
     expect(within(screen.getByTestId('tarjeta-tareas')).getByText('2')).toBeInTheDocument()
-    expect(within(screen.getByTestId('tarjeta-espacio')).getByText(/al menos/i)).toBeInTheDocument()
-    expect(within(screen.getByTestId('tarjeta-espacio')).getByText('8 KiB')).toBeInTheDocument()
+    // El espacio de r1 (4 KiB) se lee; el de r2 no, así que la cifra es un
+    // mínimo y el aviso nombra al caído. Los bytes únicos, no los lógicos.
+    const tarjeta = await screen.findByTestId('tarjeta-espacio')
+    expect(await within(tarjeta).findByText(/al menos/i)).toBeInTheDocument()
+    expect(within(tarjeta).getByText('4 KiB')).toBeInTheDocument()
+    expect(await screen.findByTestId('aviso-de-repositorios-caidos')).toHaveTextContent('s3-dos')
 
     await screen.findByText('copia web')
     expect(within(filaDe('copia web')).getByText('Correcta')).toBeInTheDocument()
