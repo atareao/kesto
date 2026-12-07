@@ -1,4 +1,9 @@
 # Changelog
+## [0.25.0] - 2026-12-07
+
+### Features
+
+- *(repositorios)* Métrica de bytes únicos y GET /api/v1/repositories/{id}/space (#271)
 ## [0.24.1] - 2026-12-06
 
 ### Documentation
@@ -10,6 +15,7 @@
 ### Miscellaneous Tasks
 
 - *(openspec)* Aparcar el change de arm64 hasta #129
+- Release v0.24.1
 ## [0.24.0] - 2026-12-05
 
 ### Documentation
