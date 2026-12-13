@@ -24,7 +24,7 @@ Proyecto **en construcción**, pero el código ya ha empezado y los cinco primer
 | Motor de copias | Cerrado: extracción por `exec` con la salida en streaming sin pasar por disco, repositorios Rustic sobre S3 con retención, un trabajador secuencial por repositorio, hub de eventos con SSE y las tres rutas nuevas del §5 (`POST /jobs/:id/run`, `GET /snapshots`, `GET /events`) (**405 tests acumulados** —401 en el binario, 20 de ellos `ignored` por exigir un motor de contenedores, más 4 de integración—) |
 | CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) | Verde: `cargo fmt --check`, `cargo clippy -- -D warnings` y `cargo test --locked` |
 | Imagen | Pendiente de `Dockerfile`; el job del pipeline se salta solo hasta que exista |
-| Crate | `publish = false` a propósito, para no dejar un placeholder permanente en crates.io |
+| Crate | Publicado en crates.io en cada release: `kesto` y `kesto-mcp` (este último instalable con `cargo install kesto-mcp`) |
 | Panel | `ui/` todavía no existe; el job de frontend del CI se salta solo |
 
 ## Arquitectura
