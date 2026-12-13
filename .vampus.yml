@@ -2,3 +2,5 @@ current_version: 0.25.0
 replaces:
   - file: Cargo.toml
     pattern: ^version\s*=\s*"{{current_version}}"$
+  - file: kesto-mcp/Cargo.toml
+    pattern: ^version\s*=\s*"{{current_version}}"$

@@ -301,9 +301,14 @@ jobs:
           VERSION="${GITHUB_REF_NAME#v}"
           if curl -sf -A 'kesto-release-ci' "https://crates.io/api/v1/crates/kesto/${VERSION}" >/dev/null; then
             echo "kesto ${VERSION} ya está en crates.io: nada que hacer."
-            exit 0
+          else
+            cargo publish
           fi
-          cargo publish
+          if curl -sf -A 'kesto-release-ci' "https://crates.io/api/v1/crates/kesto-mcp/${VERSION}" >/dev/null; then
+            echo "kesto-mcp ${VERSION} ya está en crates.io: nada que hacer."
+          else
+            cargo publish -p kesto-mcp
+          fi
 
   release:
     name: GitHub Release

@@ -384,6 +384,57 @@ export interface ListadoDeRestauraciones {
   total: number
 }
 
+// ─── Claves API ──────────────────────────────────────────────────────────────
+
+/**
+ * Permiso de una clave API. `read` solo consulta; `run` además lanza
+ * ejecuciones. Ningún scope restaura ni borra.
+ */
+export type ScopeDeClave = 'read' | 'run'
+
+/**
+ * Lectura: una fila de `GET /api/v1/tokens`.
+ *
+ * Nunca trae el token ni su hash: la clave en claro solo existe en la
+ * respuesta del alta (`ClaveEmitida`), una sola vez.
+ */
+export interface ClaveApi {
+  id: string
+  name: string
+  scopes: ScopeDeClave[]
+  /** RFC3339, en UTC. */
+  created_at: string
+  /** RFC3339, en UTC, o `null` si la clave no caduca. */
+  expires_at: string | null
+  /** RFC3339, en UTC, de la revocación; `null` si sigue vigente. */
+  revoked_at: string | null
+  /** RFC3339, en UTC, del último uso; `null` si nunca se usó. */
+  last_used_at: string | null
+}
+
+/** Escritura: `POST /api/v1/tokens`. `expires_at` es un RFC3339 opcional. */
+export interface AltaClaveApi {
+  name: string
+  scopes: ScopeDeClave[]
+  expires_at?: string
+}
+
+/**
+ * Respuesta del alta (`POST /api/v1/tokens`, **201**): el token viaja en
+ * claro **una sola vez** y nunca vuelve a servirse. El panel lo guarda solo
+ * en el estado del modal que lo emitió: nunca en `localStorage`.
+ */
+export interface ClaveEmitida {
+  id: string
+  name: string
+  scopes: ScopeDeClave[]
+  token: string
+  /** RFC3339, en UTC. */
+  created_at: string
+  /** RFC3339, en UTC, o `null` si la clave no caduca. */
+  expires_at: string | null
+}
+
 // ─── Salud y sesión ──────────────────────────────────────────────────────────
 
 /**

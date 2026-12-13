@@ -164,7 +164,7 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           # Se añade solo lo que la release toca: un artefacto suelto en el árbol
           # (por ejemplo el tarball de vampus) no debe entrar en el commit.
-          git add CHANGELOG.md .vampus.yml Cargo.toml Cargo.lock
+          git add CHANGELOG.md .vampus.yml Cargo.toml kesto-mcp/Cargo.toml Cargo.lock
           if git diff --cached --quiet; then
             echo "Nothing to commit."
           else
