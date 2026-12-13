@@ -1,9 +1,23 @@
 # Changelog
+## [0.26.0] - 2026-12-13
+
+### Documentation
+
+- *(openspec)* Plan, spec archivada y FEATURE-069 de claves API (#278)
+
+### Features
+
+- *(ui)* Sección Claves API en Ajustes para conectar agentes por MCP (#278)
+- *(mcp)* Publicar kesto-mcp en crates.io con cada release (#278)
 ## [0.25.0] - 2026-12-07
 
 ### Features
 
 - *(repositorios)* Métrica de bytes únicos y GET /api/v1/repositories/{id}/space (#271)
+
+### Miscellaneous Tasks
+
+- Release v0.25.0
 ## [0.24.1] - 2026-12-06
 
 ### Documentation
