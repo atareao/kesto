@@ -58,6 +58,12 @@ function manejadorCon(sobre: Partial<Record<string, ManejadorDeFetch>> = {}): Ma
     if (llamada.ruta === '/api/v1/repositories' && llamada.method === 'GET') {
       return { status: 200, data: [REPO] }
     }
+    if (llamada.ruta === '/api/v1/tokens' && llamada.method === 'GET') {
+      return {
+        status: 200,
+        data: { items: [], total: 0, limit: 50, offset: 0, next_page: null },
+      }
+    }
     throw new Error(`ruta inesperada: ${clave}`)
   }
 }
@@ -115,6 +121,64 @@ describe('pantalla de Ajustes', () => {
     expect(within(tabla).getByText('web')).toBeInTheDocument()
     expect(screen.queryByText('No se pudieron cargar los targets')).not.toBeInTheDocument()
     expect(screen.queryByText('No hay targets configurados')).not.toBeInTheDocument()
+    unmount()
+  })
+
+  it('en modo oidc muestra la sección de claves API con el listado de tokens', async () => {
+    instalarFetchFalso(
+      manejadorCon({
+        'GET /api/v1/auth/session': () => ({
+          status: 200,
+          data: { sub: 'lorenzo', email: 'lorenzo@atareao.es', version: '9.9.9-test' },
+        }),
+        'GET /api/v1/tokens': () => ({
+          status: 200,
+          data: {
+            items: [
+              {
+                id: 'k1',
+                name: 'agente-opencode',
+                scopes: ['read', 'run'],
+                created_at: '2026-01-02T03:04:05Z',
+                expires_at: null,
+                revoked_at: null,
+                last_used_at: null,
+              },
+            ],
+            total: 1,
+            limit: 50,
+            offset: 0,
+            next_page: null,
+          },
+        }),
+      }),
+    )
+
+    const { unmount } = montar()
+
+    expect(
+      screen.getByRole('heading', { name: 'Claves API' }),
+    ).toBeInTheDocument()
+    const tabla = await screen.findByRole('table', { name: 'Claves API' })
+    expect(within(tabla).getByText('agente-opencode')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Nueva clave API' })).toBeInTheDocument()
+    expect(
+      screen.queryByText(/requiere sesión con OIDC/i),
+    ).not.toBeInTheDocument()
+    unmount()
+  })
+
+  it('en modo disabled muestra el aviso de claves API y no pide los tokens', async () => {
+    const fetch = instalarFetchFalso(manejadorCon())
+
+    const { unmount } = montar()
+
+    expect(await screen.findByText(/requiere sesión con OIDC/i)).toBeInTheDocument()
+    await waitFor(() => {
+      expect(screen.queryByRole('table', { name: 'Claves API' })).not.toBeInTheDocument()
+    })
+    // Las rutas de tokens no están montadas en este modo: ni se piden.
+    expect(fetch.a('/api/v1/tokens')).toHaveLength(0)
     unmount()
   })
 

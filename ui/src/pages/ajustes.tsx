@@ -15,6 +15,7 @@ import { EstadoDeError } from '../components/EstadoDeError/EstadoDeError'
 import { IndicadorDeSalud } from '../components/IndicadorDeSalud/IndicadorDeSalud'
 import { ModalDeRepositorio } from '../components/ModalDeRepositorio/ModalDeRepositorio'
 import { ModalDeTarget } from '../components/ModalDeTarget/ModalDeTarget'
+import { SeccionClavesApi } from '../components/SeccionClavesApi/SeccionClavesApi'
 import {
   useBorrarRepositorio,
   useComprobarSaludDeRepositorio,
@@ -371,6 +372,26 @@ export default function Ajustes() {
           size="small"
         />
       )}
+
+      <section aria-labelledby="claves-api">
+        <Typography.Title level={2} id="claves-api" style={{ marginTop: 24 }}>
+          Claves API
+        </Typography.Title>
+        <Typography.Paragraph type="secondary">
+          Tokens para conectar agentes por MCP u otras integraciones. Ningún token restaura ni
+          borra.
+        </Typography.Paragraph>
+
+        {modoDeAutenticacion === 'disabled' ? (
+          <Alert
+            type="info"
+            showIcon
+            message="La gestión de claves API requiere sesión con OIDC; en modo de desarrollo sin autenticación las rutas de tokens no están montadas."
+          />
+        ) : modoDeAutenticacion === 'oidc' ? (
+          <SeccionClavesApi />
+        ) : null}
+      </section>
 
       <ModalDeTarget
         abierto={modalTarget}

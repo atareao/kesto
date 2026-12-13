@@ -10,6 +10,7 @@ import type { FiltrosDeSnapshots } from '../api/snapshots'
  * raíz: así caen también las variantes con filtros.
  */
 export const claves = {
+  clavesApi: ['claves'] as const,
   repositorios: ['repositorios'] as const,
   targets: ['targets'] as const,
   tareas: ['tareas'] as const,
