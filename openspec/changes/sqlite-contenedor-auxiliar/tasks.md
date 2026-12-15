@@ -1,0 +1,16 @@
+# Tareas TDD (Fases 2-5)
+- [ ] 2.1 Tests que fallan por la funcionalidad ausente: resolución del montaje implicado (prefijo más largo, sin montaje), construcción del contenedor auxiliar (config: imagen, único mount ro/rw, sin red), limpieza garantizada (mock/fake del cliente donde hoy se mockea), y escenarios de error de 1.2. Reutilizar/adaptar las pruebas existentes de extraccion.rs (:2315-2447 y :4050-4257) y de restauracion en lugar de duplicarlas.
+- [ ] 2.2 Ejecutar (cargo test / just check parcial) y confirmar RED real de lo nuevo con el resto en verde.
+- [ ] 3.1 src/docker/cliente.rs: métodos de inspección de mounts, creación del auxiliar, borrado seguro; reutilizar ejecutar/ejecutar_con_entrada. Respetar: versión de API fijada en la llamada, drenaje en el mismo runtime, inactividad máxima del motor.
+- [ ] 3.2 src/engine/extraccion.rs: rama sqlite usa el auxiliar (montaje implicado ro, readlink -f y sqlite3 -readonly … .dump dentro del auxiliar); mantener guardas (anti-bandera, env vacío, errores por campo).
+- [ ] 3.3 src/engine/restauracion.rs: rama sqlite usa el auxiliar rw (retirada + sqlite3 -safe); comprobación canónica antes de borrar.
+- [ ] 3.4 src/ipc/mensaje.rs: solo si el diseño necesita transportar el descriptor del auxiliar.
+- [ ] 3.5 Config: lectura de KESTO_SQLITE_IMAGE según el patrón de arranque vigente (vacía/ausente = error que nombra la variable; documentar en docs/ENTORNO.md).
+- [ ] 3.6 Dockerfile: paquete sqlite3 en la etapa runtime.
+- [ ] 3.7 Verificar: tests en verde + cargo check (y lo que fije just check).
+- [ ] 4.1 cargo fmt --all, cargo clippy --workspace --all-targets -- -D warnings, cargo test --locked --workspace (= just check), más just check-all si aplica.
+- [ ] 4.2 Auditoría con @rust-reviewer (ownership, errores, limpieza del auxiliar en todos los caminos, seguridad del montaje ro/rw, sin regresión de la frontera de fuente de copia). Corregir lo que señale y re-ejecutar.
+- [ ] 4.3 Actualizar rustdoc que hoy afirma «el contenedor destino tiene que traer readlink además de sqlite3» (extraccion.rs:1020-1022, :1305-1310, :1694-1696) y cualquier texto de UI/API que documente ese requisito.
+- [ ] 5.1 Prueba end-to-end con motor real (podman en local; nunca docker): backup y restore de un sqlite con WAL dentro de una imagen sin sqlite3 ni readlink; si no es posible en este entorno, dejarlo constado como follow-up explícito en docs/FEATURE-070.
+- [ ] 5.2 docs/FEATURE-070-sqlite-contenedor-auxiliar.md completa.
+- [ ] 5.3 Marcar este plan, git mv plans/PLAN-070.md plans/PLAN-070-COMPLETED.md; openspec archive sqlite-contenedor-auxiliar; commits gitmoji por tarea y PR a development (sin commitear el residuo de la tarea 0.1).
