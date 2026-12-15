@@ -97,10 +97,13 @@ FROM debian:bookworm-slim AS runtime
 
 # El runtime necesita los clientes de dedup: `pg_dump`/`psql` (postgresql-client) y
 # `mariadb-dump`/`mariadb` (mariadb-client). Corren en este contenedor, no dentro del
-# target: los calcula el detector de cambios antes de archivar.
+# target: los calcula el detector de cambios antes de archivar. Además instala `sqlite3`,
+# porque esta misma imagen es la del contenedor auxiliar efímero que Kesto crea para
+# operar targets `sqlite` (backup/restore) y ese auxiliar tiene que traer `sqlite3` y
+# `readlink` (coreutils, ya presente en la base).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-       curl ca-certificates postgresql-client mariadb-client \
+       curl ca-certificates postgresql-client mariadb-client sqlite3 \
     && rm -rf /var/lib/apt/lists/*
 
 # El panel se sirve desde `ui/dist` **relativo al CWD** (src/panel.rs), así que

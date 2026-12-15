@@ -79,6 +79,157 @@ pub const ETIQUETA_DE_FUENTE_DE_COPIA: &str = "io.kesto.backup-source";
 /// serlo.
 pub const VALOR_DE_FUENTE_DE_COPIA: &str = "true";
 
+/// Nombre de la variable que nombra la imagen del contenedor auxiliar `sqlite`.
+///
+/// Se exige **solo al ejecutar** una operación `sqlite` —nunca al arrancar—:
+/// sin imagen no hay auxiliar, y un despliegue sin targets `sqlite` no la
+/// necesita para existir. Ausente o vacía (tras recortar) es un error de
+/// operación que nombra esta variable; ver [`imagen_sqlite_validada`].
+pub const ENV_KESTO_SQLITE_IMAGE: &str = "KESTO_SQLITE_IMAGE";
+
+/// La etiqueta propia que marca un contenedor auxiliar efímero de Kesto.
+///
+/// Viaja junto a la de fuente de copia —que el auxiliar lleva al crearlo— y
+/// distingue lo que Kesto creó para una operación de lo que declaró el
+/// operador: es lo que permite encontrar y borrar auxiliares huérfanos sin
+/// tocar contenedores ajenos.
+pub const ETIQUETA_AUXILIAR: &str = "kesto.auxiliar";
+
+/// El valor de [`ETIQUETA_AUXILIAR`] para el auxiliar de una operación `sqlite`.
+pub const VALOR_AUXILIAR_SQLITE: &str = "sqlite";
+
+/// Etiqueta que identifica el contenedor destino al que sirve un auxiliar.
+pub const ETIQUETA_AUXILIAR_TARGET: &str = "kesto.auxiliar.target";
+
+/// Un montaje del contenedor destino, reducido a lo que el auxiliar necesita.
+///
+/// Es el `MountPoint` de la inspección —`Source` y `Destination`— sin los tipos
+/// de la biblioteca: lo que cruza esta frontera es contrato del crate, y atar
+/// el contrato a la representación de una dependencia convierte una subida de
+/// versión en un cambio de contrato (igual que [`Orden`] y [`Trozo`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MontajeAuxiliar {
+    /// Ruta en el anfitrión: el `Source` del montaje en el destino.
+    pub origen: String,
+    /// Ruta dentro del contenedor: el `Destination` del montaje en el destino.
+    pub destino: String,
+}
+
+/// La configuración pura del contenedor auxiliar efímero de una operación `sqlite`.
+///
+/// Es un valor —se construye y se afirma sin motor de contenedores— y
+/// [`Cliente`](super::Cliente) lo traduce a la petición de creación. Un solo
+/// montaje, el implicado: `origen` en el anfitrión, mismo `destino` dentro del
+/// auxiliar, `solo_lectura` en backup y lectura-escritura en restauración.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigAuxiliarSqlite {
+    /// Imagen de la que se crea el auxiliar (el valor validado de `KESTO_SQLITE_IMAGE`).
+    pub imagen: String,
+    /// Nombre único del auxiliar para esta operación.
+    pub nombre: String,
+    /// El único montaje del auxiliar: el implicado del destino.
+    pub montaje: MontajeAuxiliar,
+    /// `true` en backup (solo lectura) y `false` en restauración.
+    pub solo_lectura: bool,
+    /// Sin red (`network_mode = "none"`): el auxiliar no habla con nadie.
+    pub sin_red: bool,
+    /// Etiquetas al crear: la de fuente de copia y la propia de auxiliar.
+    pub etiquetas: Vec<(String, String)>,
+    /// Proceso principal persistente y trivial; el trabajo va por `exec`.
+    pub cmd: Vec<String>,
+}
+
+/// El montaje **implicado** por un `db_path`: el de destino más largo que lo contiene.
+///
+/// Un montaje contiene a `db_path` si su `destino` es igual a `db_path` o es
+/// prefijo suyo seguido de `/` —frontera de ruta, no prefijo de cadena:
+/// `/datos` no contiene `/datos2/base.db`—. Gana el destino más largo.
+pub fn seleccionar_montaje_implicado<'a>(
+    montajes: &'a [MontajeAuxiliar],
+    db_path: &str,
+) -> Option<&'a MontajeAuxiliar> {
+    let mut elegido: Option<&'a MontajeAuxiliar> = None;
+    for montaje in montajes {
+        let destino = &montaje.destino;
+        if destino.is_empty() || !destino.starts_with('/') {
+            continue;
+        }
+        let coincide = if destino == db_path {
+            true
+        } else if destino == "/" {
+            // La raíz contiene todo el árbol absoluto.
+            db_path.starts_with('/')
+        } else if destino.ends_with('/') {
+            db_path.starts_with(destino.as_str())
+        } else {
+            db_path.starts_with(&format!("{destino}/"))
+        };
+        if coincide {
+            let es_mejor = match &elegido {
+                None => true,
+                Some(actual) => destino.len() > actual.destino.len(),
+            };
+            if es_mejor {
+                elegido = Some(montaje);
+            }
+        }
+    }
+    elegido
+}
+
+/// Construye la configuración del contenedor auxiliar `sqlite` para una operación.
+///
+/// `solo_lectura = true` es el backup y `false` la restauración. La imagen
+/// llega validada por [`imagen_sqlite_validada`] y esta función la vuelve a
+/// exigir: vacía o solo espacios es [`Error::ImagenSqliteNoConfigurada`],
+/// que nombra `KESTO_SQLITE_IMAGE` sin publicar el valor.
+/// `contenedor_destino` se registra como etiqueta para poder identificar huérfanos.
+pub fn construir_config_auxiliar_sqlite(
+    nombre: &str,
+    imagen: &str,
+    montaje: MontajeAuxiliar,
+    solo_lectura: bool,
+    contenedor_destino: &str,
+) -> Result<ConfigAuxiliarSqlite, Error> {
+    let imagen = imagen_sqlite_validada(Some(imagen))?;
+    Ok(ConfigAuxiliarSqlite {
+        imagen,
+        nombre: nombre.to_owned(),
+        montaje,
+        solo_lectura,
+        sin_red: true,
+        etiquetas: vec![
+            (
+                ETIQUETA_DE_FUENTE_DE_COPIA.to_owned(),
+                VALOR_DE_FUENTE_DE_COPIA.to_owned(),
+            ),
+            (
+                ETIQUETA_AUXILIAR.to_owned(),
+                VALOR_AUXILIAR_SQLITE.to_owned(),
+            ),
+            (
+                ETIQUETA_AUXILIAR_TARGET.to_owned(),
+                contenedor_destino.to_owned(),
+            ),
+        ],
+        cmd: vec!["sleep".to_owned(), "infinity".to_owned()],
+    })
+}
+
+/// Valida el valor de `KESTO_SQLITE_IMAGE` en tiempo de operación.
+///
+/// Ausente, vacía o solo espacios es [`Error::ImagenSqliteNoConfigurada`];
+/// en caso contrario devuelve el valor recortado. No se consulta al arrancar:
+/// un despliegue sin targets `sqlite` arranca sin esta variable.
+pub fn imagen_sqlite_validada(valor: Option<&str>) -> Result<String, Error> {
+    let valor = valor.ok_or(Error::ImagenSqliteNoConfigurada)?;
+    let valor = valor.trim();
+    if valor.is_empty() {
+        return Err(Error::ImagenSqliteNoConfigurada);
+    }
+    Ok(valor.to_owned())
+}
+
 /// Una orden a ejecutar dentro de un contenedor.
 ///
 /// `cmd` es la línea de comandos **como lista de argumentos**, no como cadena: la API de
@@ -351,6 +502,31 @@ pub enum Error {
     )]
     ContenedorNoEsFuenteDeCopia {
         /// Contenedor que no se declaró fuente de copia.
+        contenedor: String,
+    },
+
+    /// No se puede operar un target `sqlite` porque `KESTO_SQLITE_IMAGE` no está configurada.
+    ///
+    /// Se exige **solo al ejecutar** una operación `sqlite` (no al arranque). El mensaje
+    /// nombra la variable y no publica ningún valor: no hay valor útil que mostrar y, si lo
+    /// hubiera, no le pertenece al registro.
+    #[error(
+        "la variable de entorno KESTO_SQLITE_IMAGE no está configurada: sin ella no se puede \
+         crear el contenedor auxiliar para la operación sqlite"
+    )]
+    ImagenSqliteNoConfigurada,
+
+    /// Ningún montaje del contenedor destino contiene el `db_path` declarado.
+    ///
+    /// Se devuelve **antes** de crear el auxiliar o ejecutar nada. Nombra el contenedor y el
+    /// campo (`db_path`) para que el operador sepa qué mirar, pero no publica la ruta en el
+    /// `Display` para no filtrar la disposición del contenedor más de lo necesario.
+    #[error(
+        "ningún montaje del contenedor `{contenedor}` contiene el `db_path` declarado: no hay \
+         un montaje implicado desde el que el contenedor auxiliar pueda operar"
+    )]
+    MontajeImplicadoNoEncontrado {
+        /// Contenedor destino cuyo montaje se buscó.
         contenedor: String,
     },
 }
@@ -652,5 +828,149 @@ mod pruebas_de_redaccion {
             matches!(&error, Error::MotorNoDisponible { socket: guardado, .. } if guardado == &socket),
             "el campo socket se perdió: {error:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod pruebas_auxiliar_sqlite {
+    use super::{
+        ETIQUETA_AUXILIAR, ETIQUETA_AUXILIAR_TARGET, ETIQUETA_DE_FUENTE_DE_COPIA, Error,
+        MontajeAuxiliar, VALOR_AUXILIAR_SQLITE, VALOR_DE_FUENTE_DE_COPIA,
+        construir_config_auxiliar_sqlite, imagen_sqlite_validada, seleccionar_montaje_implicado,
+    };
+
+    fn montaje(destino: &str) -> MontajeAuxiliar {
+        MontajeAuxiliar {
+            origen: format!("/host{destino}"),
+            destino: destino.to_owned(),
+        }
+    }
+
+    // (a) selección de montaje implicado
+
+    #[test]
+    fn el_montaje_implicado_es_el_prefijo_mas_largo_con_frontera_de_ruta() {
+        let montajes = vec![montaje("/datos"), montaje("/datos/sub")];
+        let elegido = seleccionar_montaje_implicado(&montajes, "/datos/sub/base.db");
+        assert_eq!(elegido, Some(&montajes[1]));
+    }
+
+    #[test]
+    fn un_destino_que_es_prefijo_de_cadena_pero_no_de_ruta_no_coincide() {
+        let montajes = vec![montaje("/datos")];
+        let elegido = seleccionar_montaje_implicado(&montajes, "/datos2/base.db");
+        assert_eq!(elegido, None);
+    }
+
+    #[test]
+    fn sin_montaje_que_contenga_el_db_path_no_hay_coincidencia() {
+        let montajes = vec![montaje("/otro"), montaje("/var/lib")];
+        let elegido = seleccionar_montaje_implicado(&montajes, "/datos/base.db");
+        assert_eq!(elegido, None);
+    }
+
+    #[test]
+    fn un_destino_igual_al_db_path_es_montaje_implicado() {
+        let montajes = vec![montaje("/datos/base.db")];
+        let elegido = seleccionar_montaje_implicado(&montajes, "/datos/base.db");
+        assert_eq!(elegido, Some(&montajes[0]));
+    }
+
+    #[test]
+    fn sin_montajes_no_hay_coincidencia() {
+        let elegido = seleccionar_montaje_implicado(&[], "/datos/base.db");
+        assert_eq!(elegido, None);
+    }
+
+    // (b) construcción de config del auxiliar
+
+    #[test]
+    fn la_config_del_auxiliar_de_backup_lleva_un_solo_montaje_ro_sin_red_y_etiquetas() {
+        let config = construir_config_auxiliar_sqlite(
+            "kesto-aux-1",
+            "ghcr.io/atareao/kesto:latest",
+            montaje("/datos"),
+            true,
+            "mi-contenedor",
+        )
+        .expect("la config válida se construye");
+
+        assert_eq!(config.imagen, "ghcr.io/atareao/kesto:latest");
+        assert_eq!(config.nombre, "kesto-aux-1");
+        assert_eq!(config.montaje.destino, "/datos");
+        assert!(
+            config.solo_lectura,
+            "el backup monta el implicado en solo lectura"
+        );
+        assert!(config.sin_red, "el auxiliar no debe tener red");
+        assert!(
+            config
+                .etiquetas
+                .iter()
+                .any(|(k, v)| k == ETIQUETA_DE_FUENTE_DE_COPIA && v == VALOR_DE_FUENTE_DE_COPIA),
+            "el auxiliar debe llevar la etiqueta de fuente de copia: {:?}",
+            config.etiquetas
+        );
+        assert!(
+            config
+                .etiquetas
+                .iter()
+                .any(|(k, v)| k == ETIQUETA_AUXILIAR && v == VALOR_AUXILIAR_SQLITE),
+            "el auxiliar debe llevar su etiqueta propia: {:?}",
+            config.etiquetas
+        );
+        assert!(
+            config
+                .etiquetas
+                .iter()
+                .any(|(k, v)| k == ETIQUETA_AUXILIAR_TARGET && v == "mi-contenedor"),
+            "el auxiliar debe identificar el contenedor destino: {:?}",
+            config.etiquetas
+        );
+        assert_eq!(
+            config.cmd,
+            vec!["sleep".to_owned(), "infinity".to_owned()],
+            "el auxiliar necesita un proceso principal persistente trivial"
+        );
+    }
+
+    #[test]
+    fn la_config_del_auxiliar_de_restauracion_monta_en_lectura_escritura() {
+        let config = construir_config_auxiliar_sqlite(
+            "kesto-aux-2",
+            "ghcr.io/atareao/kesto:latest",
+            montaje("/datos"),
+            false,
+            "mi-contenedor",
+        )
+        .expect("la config válida se construye");
+        assert!(
+            !config.solo_lectura,
+            "la restauración necesita escribir el .db"
+        );
+    }
+
+    #[test]
+    fn la_imagen_sqlite_ausente_o_vacia_es_error_que_nombra_la_variable() {
+        for valor in [None, Some(""), Some("   ")] {
+            let error = imagen_sqlite_validada(valor)
+                .expect_err("sin imagen no se puede crear el auxiliar");
+            assert!(
+                matches!(error, Error::ImagenSqliteNoConfigurada),
+                "el error debe nombrar la variable, no caer en silencio: {error:?}"
+            );
+            let mensaje = error.to_string();
+            assert!(
+                mensaje.contains("KESTO_SQLITE_IMAGE"),
+                "el mensaje debe nombrar la variable: {mensaje}"
+            );
+        }
+    }
+
+    #[test]
+    fn la_imagen_sqlite_valida_se_recorta() {
+        let imagen = imagen_sqlite_validada(Some("  ghcr.io/atareao/kesto:latest  "))
+            .expect("una imagen explícita es válida");
+        assert_eq!(imagen, "ghcr.io/atareao/kesto:latest");
     }
 }

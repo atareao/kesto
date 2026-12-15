@@ -352,7 +352,7 @@ fn la_api_no_lee_docker_host() {
 }
 
 #[test]
-fn la_lista_blanca_ipc_tiene_exactamente_ocho_operaciones() {
+fn la_lista_blanca_ipc_tiene_exactamente_diez_operaciones() {
     let esperadas = BTreeSet::from([
         "Comprobar".to_owned(),
         "CrearContenedor".to_owned(),
@@ -362,6 +362,13 @@ fn la_lista_blanca_ipc_tiene_exactamente_ocho_operaciones() {
         "InspeccionarExec".to_owned(),
         "IniciarExec".to_owned(),
         "ListarContenedores".to_owned(),
+        // Auxiliar `sqlite` efímero (issue #284): crear y borrar el auxiliar.
+        // El contrato es reducido: la API solo aporta contenedor destino y
+        // `db_path`; el motor resuelve imagen/montajes/configuración. La API no
+        // enlaza `bollard`, así que estas operaciones cruzan el proceso
+        // privilegiado como las demás.
+        "CrearAuxiliarSqlite".to_owned(),
+        "BorrarAuxiliar".to_owned(),
     ]);
 
     let mut cuerpo_encontrado = None;
@@ -379,7 +386,7 @@ fn la_lista_blanca_ipc_tiene_exactamente_ocho_operaciones() {
     assert_eq!(
         variantes_de_primer_nivel(&cuerpo),
         esperadas,
-        "SEC-06 la lista blanca IPC no contiene exactamente las ocho operaciones permitidas"
+        "SEC-06 la lista blanca IPC no contiene exactamente las diez operaciones permitidas"
     );
 }
 
