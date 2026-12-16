@@ -1,10 +1,19 @@
 # Changelog
+## [0.27.1] - 2026-12-16
+
+### Bug Fixes
+
+- Test espera MontajeImplicadoNoEncontrado sin bind mount
 ## [0.27.0] - 2026-12-16
 
 ### Features
 
 - Respaldo/restauración SQLite con contenedor auxiliar efímero (#285)
 - Release v0.27.0 (merge development for #284 sqlite auxiliary container)
+
+### Miscellaneous Tasks
+
+- Release v0.27.0
 ## [0.26.0] - 2026-12-13
 
 ### Documentation
