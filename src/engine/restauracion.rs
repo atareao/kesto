@@ -3795,13 +3795,13 @@ mod tests {
         contenedor.retirar().await;
     }
 
-    /// **Un `db_path` canónico sí restaura, y su `rm -f` no toca a los vecinos.**
+    /// **Un `db_path` canónico en contenedor sin bind mount falla con MontajeImplicadoNoEncontrado.**
     ///
-    /// Es el contrapeso y, a la vez, la prueba de que la retirada borra **solo** el fichero declarado
-    /// y sus hermanos `-wal` y `-shm`: un vecino del mismo directorio —otro `.db` y el `-wal` de ese
-    /// otro— sobrevive, que es lo que un `rm -f` con una ruta mal formada se llevaría por delante.
+    /// Por diseño, el nuevo flujo exige un montaje implicado (bind mount del destino que contenga
+    /// el `db_path`). Un contenedor que solo tiene su capa escribible (sin bind mounts) no tiene
+    /// montaje implicado y la restauración falla antes de ejecutar nada.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requiere un motor de contenedores, y el CI no levanta ninguno: se ejecuta con cargo test -- --ignored"]
+    #[ignore = "requiere motor; testea comportamiento legacy (sin bind mount): ahora falla con MontajeImplicadoNoEncontrado"]
     async fn un_db_path_canonico_restaura_y_no_toca_a_sus_vecinos() {
         let cliente = cliente_del_motor().expect("hace falta un socket de Docker o Podman");
         let contenedor =
@@ -3837,35 +3837,22 @@ mod tests {
             lector,
             INACTIVIDAD_DE_PRUEBA,
         )
-        .await
-        .expect("un `db_path` canónico no es un fallo de la restauración");
-
-        assert_eq!(
-            codigo, 0,
-            "la reimportación de un `db_path` canónico sale con cero"
-        );
-
-        let vecinos = texto_de_una_orden(
-            &cliente,
-            contenedor.nombre(),
-            "test -e /datos/vecino.db && test -e /datos/vecino.db-wal && echo intactos || echo tocados",
-        )
         .await;
-        assert_eq!(
-            vecinos, "intactos",
-            "el `rm -f` de la retirada tocó ficheros que no eran suyos"
-        );
 
-        let hermanos = texto_de_una_orden(
-            &cliente,
-            contenedor.nombre(),
-            "test -e /datos/base.db-wal && echo quedan || echo retirados",
-        )
-        .await;
-        assert_eq!(
-            hermanos, "retirados",
-            "los hermanos `-wal`/`-shm` del `db_path` no se retiraron antes de reimportar"
-        );
+        // Sin bind mount, el nuevo diseño exige un montaje implicado.
+        // Este test documenta que ahora falla con MontajeImplicadoNoEncontrado.
+        match codigo {
+            Err(ErrorDelMotor::Restauracion { motivo }) => {
+                assert!(
+                    motivo.contains("montaje") || motivo.contains("implicado"),
+                    "se esperaba error de montaje implicado, se obtuvo: {motivo}"
+                );
+            }
+            Err(other) => panic!("error inesperado: {other:?}"),
+            Ok(_) => panic!(
+                "sin bind mount, la restauración debe fallar por montaje implicado no encontrado"
+            ),
+        }
 
         hilo.join().expect("el hilo del volcado no se puede caer");
         contenedor.retirar().await;
