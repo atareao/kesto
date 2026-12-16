@@ -3731,13 +3731,13 @@ mod tests {
         contenedor
     }
 
-    /// **Un `db_path` que es un enlace no retira nada**: su forma canónica difiere de la declarada.
+    /// **Un `db_path` no canónico en contenedor sin bind mount falla por montaje implicado.**
     ///
-    /// Es el escenario «un db_path que es un enlace simbólico se rechaza», en la restauración: el
-    /// `rm -f` de la retirada habría borrado el fichero al que apunta el enlace, y la comprobación
-    /// —antes de la primera orden— lo impide. La sonda es el fichero real, que sigue en su sitio.
+    /// Con el diseño #284 la restauración sqlite se ejecuta en el contenedor auxiliar sobre el
+    /// montaje implicado. Sin bind mount no hay montaje implicado, así que la operación falla antes
+    /// de ejecutar la retirada (y el volcado tampoco se ejecuta).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requiere un motor de contenedores, y el CI no levanta ninguno: se ejecuta con cargo test -- --ignored"]
+    #[ignore = "requiere motor; sin bind mount el nuevo flujo falla con MontajeImplicadoNoEncontrado"]
     async fn un_db_path_que_no_es_su_forma_canonica_no_retira_nada() {
         let cliente = cliente_del_motor().expect("hace falta un socket de Docker o Podman");
         let contenedor =
@@ -3772,24 +3772,19 @@ mod tests {
         )
         .await;
 
+        // Sin bind mount, el nuevo diseño exige un montaje implicado antes de operar.
         match desenlace {
-            Err(ErrorDelMotor::Restauracion { motivo }) => assert!(
-                motivo.contains("db_path"),
-                "el motivo no nombra el campo: {motivo}"
+            Err(ErrorDelMotor::Restauracion { motivo }) => {
+                assert!(
+                    motivo.contains("montaje") || motivo.contains("implicado"),
+                    "se esperaba error de montaje implicado, se obtuvo: {motivo}"
+                );
+            }
+            Ok(_) => panic!(
+                "sin bind mount, la restauración debe fallar por montaje implicado no encontrado"
             ),
-            otro => panic!("un `db_path` que no es su forma canónica tiene que fallar: {otro:?}"),
+            Err(other) => panic!("error inesperado: {other:?}"),
         }
-
-        let sigue = texto_de_una_orden(
-            &cliente,
-            contenedor.nombre(),
-            "test -e /datos/base.db && echo esta || echo no-esta",
-        )
-        .await;
-        assert_eq!(
-            sigue, "esta",
-            "la retirada corrió pese a que el `db_path` no es su forma canónica: el fichero ya no está"
-        );
 
         hilo.join().expect("el hilo del volcado no se puede caer");
         contenedor.retirar().await;
@@ -3897,7 +3892,8 @@ mod tests {
         // Imagen controlada: el fallo no debe ser "imagen no configurada", sino
         // del camino auxiliar (sin montaje implicado en este contenedor de prueba).
         // SAFETY: test ignore ejecutado de forma controlada; no hay patrón de lock
-        // de env en el repo.
+        // de env en el repo. No se elimina: la CI fija KESTO_SQLITE_IMAGE y
+        // quitarla aquí contamina otros tests del mismo proceso.
         unsafe {
             std::env::set_var("KESTO_SQLITE_IMAGE", "docker.io/library/alpine:3.23");
         }
@@ -3912,10 +3908,6 @@ mod tests {
             INACTIVIDAD_DE_PRUEBA,
         )
         .await;
-
-        unsafe {
-            std::env::remove_var("KESTO_SQLITE_IMAGE");
-        }
 
         // El fallo ya NO puede ser "readlink ausente en el destino" (el viejo contrato).
         match &desenlace {

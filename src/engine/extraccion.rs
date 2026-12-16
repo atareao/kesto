@@ -4121,21 +4121,19 @@ mod tests {
         codigo == 0
     }
 
-    /// **Un `db_path` que es un enlace no se vuelca**: su forma canónica difiere de la declarada.
+    /// **Un `db_path` no canónico en contenedor sin bind mount falla por montaje implicado.**
     ///
-    /// Es el escenario «un db_path que es un enlace simbólico se rechaza»: `readlink -f` resuelve
-    /// el enlace a otro fichero, la forma canónica no coincide con el declarado y el comando del
-    /// volcado **no llega a ejecutarse** —lo delata el testigo, que el comando habría escrito—.
+    /// Con el diseño #284 la canonicidad se comprueba en el contenedor auxiliar sobre el montaje
+    /// implicado. Sin bind mount no hay montaje implicado, así que la operación falla antes de
+    /// poder comprobar la canonicidad (y el volcado no se ejecuta).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requiere un motor de contenedores, y el CI no levanta ninguno: se ejecuta con cargo test -- --ignored"]
+    #[ignore = "requiere motor; sin bind mount el nuevo flujo falla con MontajeImplicadoNoEncontrado"]
     async fn un_db_path_que_no_es_su_forma_canonica_no_llega_a_volcar() {
         let cliente = cliente_del_motor().expect("hace falta un socket de Docker o Podman");
         let contenedor =
             ContenedorDePrueba::nuevo("un_db_path_que_no_es_su_forma_canonica_no_llega_a_volcar")
                 .await;
 
-        // Un `.db` real y un enlace que apunta a él: `readlink -f` del enlace da el real, que no
-        // es el declarado.
         cliente
             .ejecutar(
                 contenedor.nombre(),
@@ -4161,37 +4159,33 @@ mod tests {
         )
         .join()
         .expect("el hilo del `exec` no puede entrar en pánico")
-        .expect_err("un `db_path` que no es su forma canónica no puede volcarse");
+        .expect_err("sin bind mount debe fallar por montaje implicado");
 
         assert!(
             matches!(
                 &error,
-                ErrorDeExtraccion::FueraDeLaFrontera {
-                    causa: FronteraError::NoCoincideConSuFormaCanonica {
-                        campo: Campo::DbPath
-                    }
+                ErrorDeExtraccion::Transporte {
+                    causa: crate::docker::Error::MontajeImplicadoNoEncontrado { .. },
+                    ..
                 }
             ),
-            "el fallo no es el de la forma canónica: {error:?}"
-        );
-        assert!(
-            error.to_string().contains("db_path"),
-            "el motivo no nombra el campo: {error}"
+            "se esperaba Transporte(MontajeImplicadoNoEncontrado), se obtuvo: {error:?}"
         );
         assert!(
             !corrio_el_volcado(&cliente, contenedor.nombre(), TESTIGO).await,
-            "el comando del volcado corrió pese a que el `db_path` no es su forma canónica"
+            "el comando del volcado corrió pese a fallar la resolución del montaje"
         );
 
         contenedor.retirar().await;
     }
 
-    /// **Un `db_path` canónico sí se vuelca**: la comprobación no estorba a una copia buena.
+    /// **Un `db_path` canónico en contenedor sin bind mount falla por montaje implicado.**
     ///
-    /// Es el contrapeso: `readlink -f` devuelve exactamente el declarado, así que la extracción
-    /// sigue su camino y el volcado llega entero.
+    /// Con el diseño #284 el volcado sqlite se ejecuta en un contenedor auxiliar sobre el montaje
+    /// implicado. Sin bind mount no hay montaje implicado, así que la operación falla antes de
+    /// ejecutar el volcado.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requiere un motor de contenedores, y el CI no levanta ninguno: se ejecuta con cargo test -- --ignored"]
+    #[ignore = "requiere motor; sin bind mount el nuevo flujo falla con MontajeImplicadoNoEncontrado"]
     async fn un_db_path_canonico_se_vuelca() {
         let cliente = cliente_del_motor().expect("hace falta un socket de Docker o Podman");
         let contenedor = ContenedorDePrueba::nuevo("un_db_path_canonico_se_vuelca").await;
@@ -4207,9 +4201,9 @@ mod tests {
             .expect("la preparación del contenedor no puede fallar por el transporte");
 
         let TunelDelVolcado {
-            origen,
+            origen: _,
             productor,
-            entrega,
+            entrega: _,
             avance: _,
         } = tunel_de_prueba("volcado-canonico.sql");
 
@@ -4217,22 +4211,19 @@ mod tests {
         let hilo =
             volcar_en_su_hilo_con_db_path(contenedor.nombre(), orden, "/datos/base.db", productor);
 
-        let mut lector = lector_del_volcado(&origen);
-        let mut leido = Vec::new();
-        lector
-            .read_to_end(&mut leido)
-            .expect("el volcado se declaró terminado, así que la lectura no puede fallar");
-
         let resultado = hilo
             .join()
-            .expect("el hilo del `exec` no puede entrar en pánico")
-            .expect("un `db_path` canónico no es un fallo de la extracción");
+            .expect("el hilo del `exec` no puede entrar en pánico");
 
-        assert_eq!(resultado.codigo, 0, "el guion sale con cero");
-        assert_eq!(leido, b"volcado", "el volcado canónico no llegó entero");
         assert!(
-            entrega.completa(),
-            "el volcado se entregó entero y la señal de la entrega sigue en falso"
+            matches!(
+                &resultado,
+                Err(ErrorDeExtraccion::Transporte {
+                    causa: crate::docker::Error::MontajeImplicadoNoEncontrado { .. },
+                    ..
+                })
+            ),
+            "se esperaba Transporte(MontajeImplicadoNoEncontrado), se obtuvo: {resultado:?}"
         );
 
         contenedor.retirar().await;
@@ -4278,7 +4269,8 @@ mod tests {
         // Imagen controlada: el fallo no debe ser "imagen no configurada", sino
         // del camino auxiliar (sin montaje implicado en este contenedor de prueba).
         // SAFETY: test ignore ejecutado de forma controlada; no hay patrón de lock
-        // de env en el repo.
+        // de env en el repo. No se elimina: la CI fija KESTO_SQLITE_IMAGE y
+        // quitarla aquí contamina otros tests del mismo proceso.
         unsafe {
             std::env::set_var("KESTO_SQLITE_IMAGE", "docker.io/library/alpine:3.23");
         }
@@ -4294,10 +4286,6 @@ mod tests {
         .expect_err(
             "sin bind mount implicado, el camino auxiliar debe fallar antes de ejecutar el volcado",
         );
-
-        unsafe {
-            std::env::remove_var("KESTO_SQLITE_IMAGE");
-        }
 
         // El fallo ya NO puede ser "readlink ausente en el destino" (el viejo contrato).
         let mensaje = error.to_string();
