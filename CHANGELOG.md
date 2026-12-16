@@ -1,9 +1,18 @@
 # Changelog
+## [0.27.2] - 2026-12-16
+
+### Miscellaneous Tasks
+
+- Añade KESTO_SQLITE_IMAGE al job E2E
 ## [0.27.1] - 2026-12-16
 
 ### Bug Fixes
 
 - Test espera MontajeImplicadoNoEncontrado sin bind mount
+
+### Miscellaneous Tasks
+
+- Release v0.27.1
 ## [0.27.0] - 2026-12-16
 
 ### Features
