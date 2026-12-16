@@ -4,16 +4,24 @@ use std::future::Future;
 use std::time::Duration;
 
 use bollard::Docker;
-use bollard::container::{InspectContainerOptions, LogOutput};
+use bollard::container::{
+    Config as ContainerConfig, CreateContainerOptions, InspectContainerOptions, LogOutput,
+    RemoveContainerOptions, StartContainerOptions,
+};
 use bollard::exec::{CreateExecOptions, StartExecOptions, StartExecResults};
 // El modelo de la inspección se importa de `bollard::models` —el reexport de la biblioteca—
 // y no de `bollard::exec`: en `exec` el nombre está **privado**, así que la ruta corta no
 // compila.
-use bollard::models::{ContainerInspectResponse, ExecInspectResponse};
+use bollard::models::{ContainerInspectResponse, ExecInspectResponse, HostConfig};
 use futures_util::StreamExt;
+use std::collections::HashMap;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
-use super::{Canal, ETIQUETA_DE_FUENTE_DE_COPIA, Error, Orden, Trozo, VALOR_DE_FUENTE_DE_COPIA};
+use super::{
+    Canal, ENV_KESTO_SQLITE_IMAGE, ETIQUETA_DE_FUENTE_DE_COPIA, Error, MontajeAuxiliar, Orden,
+    Trozo, VALOR_DE_FUENTE_DE_COPIA, construir_config_auxiliar_sqlite, imagen_sqlite_validada,
+    seleccionar_montaje_implicado,
+};
 
 /// El cliente del motor de contenedores.
 ///
@@ -585,6 +593,142 @@ impl Cliente {
             .map_err(|causa| Error::del_contenedor(contenedor, causa))?;
 
         exigir_la_etiqueta_de_fuente(contenedor, &inspeccion)
+    }
+
+    /// Los montajes del contenedor destino, reducidos a [`MontajeAuxiliar`].
+    ///
+    /// Inspecciona el contenedor y proyecta cada `MountPoint` a su `Source` y
+    /// `Destination`; el llamante elige el implicado con
+    /// [`seleccionar_montaje_implicado`](super::seleccionar_montaje_implicado).
+    ///
+    /// # Errors
+    ///
+    /// Devuelve [`Error::MotorContesta`] / [`Error::MotorNoContesta`] si la
+    /// inspección falla.
+    pub async fn montajes_del_contenedor(
+        &self,
+        contenedor: &str,
+    ) -> Result<Vec<MontajeAuxiliar>, Error> {
+        let inspeccion = self
+            .docker
+            .inspect_container(contenedor, None::<InspectContainerOptions>)
+            .await
+            .map_err(|causa| Error::del_contenedor(contenedor, causa))?;
+        let montajes = inspeccion
+            .mounts
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|m| {
+                let origen = m.source?;
+                let destino = m.destination?;
+                Some(MontajeAuxiliar { origen, destino })
+            })
+            .collect();
+        Ok(montajes)
+    }
+
+    /// Crea y arranca el contenedor auxiliar efímero de una operación `sqlite`.
+    ///
+    /// El solicitante solo aporta el contenedor destino y el `db_path`; este
+    /// cliente (lado motor/privilegiado) resuelve la imagen desde
+    /// `KESTO_SQLITE_IMAGE`, inspecciona los montajes, elige el implicado y
+    /// construye la configuración con etiquetas/cmd/red fijos.
+    ///
+    /// # Errors
+    ///
+    /// Devuelve error si falta la imagen, no hay montaje implicado o el motor falla.
+    pub async fn crear_contenedor_auxiliar(
+        &self,
+        contenedor_destino: &str,
+        db_path: &str,
+        solo_lectura: bool,
+    ) -> Result<String, Error> {
+        let imagen = imagen_sqlite_validada(std::env::var(ENV_KESTO_SQLITE_IMAGE).ok().as_deref())?;
+        let montajes = self.montajes_del_contenedor(contenedor_destino).await?;
+        let montaje = seleccionar_montaje_implicado(&montajes, db_path)
+            .ok_or_else(|| Error::MontajeImplicadoNoEncontrado {
+                contenedor: contenedor_destino.to_owned(),
+            })?
+            .clone();
+        let nombre = format!("kesto-aux-sqlite-{}", uuid::Uuid::new_v4());
+        let config = construir_config_auxiliar_sqlite(
+            &nombre,
+            &imagen,
+            montaje,
+            solo_lectura,
+            contenedor_destino,
+        )?;
+
+        let modo = if config.solo_lectura { "ro" } else { "rw" };
+        let bind = format!(
+            "{}:{}:{}",
+            config.montaje.origen, config.montaje.destino, modo
+        );
+        let etiquetas: HashMap<String, String> = config.etiquetas.iter().cloned().collect();
+        let configuracion = ContainerConfig {
+            image: Some(config.imagen.clone()),
+            cmd: Some(config.cmd.clone()),
+            env: Some(Vec::new()),
+            labels: Some(etiquetas),
+            host_config: Some(HostConfig {
+                binds: Some(vec![bind]),
+                network_mode: Some("none".to_owned()),
+                auto_remove: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        self.docker
+            .create_container(
+                Some(CreateContainerOptions {
+                    name: config.nombre.clone(),
+                    platform: None,
+                }),
+                configuracion,
+            )
+            .await
+            .map_err(|causa| Error::del_contenedor(&config.nombre, causa))?;
+        if let Err(causa) = self
+            .docker
+            .start_container(&config.nombre, None::<StartContainerOptions<String>>)
+            .await
+        {
+            // Best-effort: no dejar un auxiliar creado pero sin arrancar.
+            let opciones = RemoveContainerOptions {
+                force: true,
+                ..Default::default()
+            };
+            let _ = self
+                .docker
+                .remove_container(&config.nombre, Some(opciones))
+                .await;
+            return Err(Error::del_contenedor(&config.nombre, causa));
+        }
+        Ok(config.nombre)
+    }
+
+    /// Borra el contenedor auxiliar, forzando si está en marcha.
+    ///
+    /// Es la limpieza garantizada de cada operación `sqlite`: se llama también
+    /// en error, antes de devolver el resultado. Es idempotente si el
+    /// contenedor ya no existe.
+    ///
+    /// # Errors
+    ///
+    /// Devuelve error del motor si el borrado falla por una causa distinta a
+    /// "no existe".
+    pub async fn borrar_contenedor_auxiliar(&self, nombre: &str) -> Result<(), Error> {
+        let opciones = RemoveContainerOptions {
+            force: true,
+            ..Default::default()
+        };
+        match self.docker.remove_container(nombre, Some(opciones)).await {
+            Ok(()) => Ok(()),
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => Ok(()),
+            Err(causa) => Err(Error::del_contenedor(nombre, causa)),
+        }
     }
 }
 
@@ -1413,6 +1557,177 @@ mod tests {
         );
 
         contenedor.retirar().await;
+    }
+
+    /// (issue #284) Los montajes de un contenedor destino se leen de su inspección.
+    ///
+    /// El destino se crea aquí con un bind conocido (`/:/datos:ro`, sin crear
+    /// fichero alguno) y la lectura debe devolverlo como [`MontajeAuxiliar`]:
+    /// es la materia prima de la que GREEN elegirá el montaje implicado.
+    #[tokio::test]
+    #[ignore = "requiere un motor de contenedores, y el CI no levanta ninguno: se ejecuta con cargo test -- --ignored"]
+    async fn los_montajes_del_contenedor_devuelven_su_bind() {
+        use bollard::container::{
+            Config as ConfigDelContenedor, CreateContainerOptions, RemoveContainerOptions,
+            StartContainerOptions,
+        };
+        use bollard::models::HostConfig;
+
+        let socket = socket_del_motor().expect("hace falta un socket de Docker o Podman");
+        let docker = bollard::Docker::connect_with_socket(
+            &socket,
+            TIMEOUT_DEL_MOTOR.as_secs(),
+            bollard::API_DEFAULT_VERSION,
+        )
+        .expect("el socket existe, así que el cliente del arnés se construye");
+        let nombre = "kesto-prueba-montajes-aux";
+
+        let _ = docker
+            .remove_container(
+                nombre,
+                Some(RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await;
+
+        docker
+            .create_container(
+                Some(CreateContainerOptions {
+                    name: nombre.to_owned(),
+                    platform: None,
+                }),
+                ConfigDelContenedor {
+                    image: Some("docker.io/library/alpine:3.23".to_owned()),
+                    cmd: Some(vec!["sleep".to_owned(), "600".to_owned()]),
+                    host_config: Some(HostConfig {
+                        binds: Some(vec!["/:/datos:ro".to_owned()]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("el contenedor destino de prueba debe poder crearse");
+        docker
+            .start_container(nombre, None::<StartContainerOptions<String>>)
+            .await
+            .expect("el contenedor destino de prueba debe poder arrancarse");
+
+        let cliente = cliente_del_motor().expect("hace falta un socket de Docker o Podman");
+        let montajes = cliente
+            .montajes_del_contenedor(nombre)
+            .await
+            .expect("la inspección de montajes no puede fallar por el transporte");
+
+        assert!(
+            montajes
+                .iter()
+                .any(|montaje| montaje.destino == "/datos" && montaje.origen == "/"),
+            "la lectura debe devolver el bind creado: {montajes:?}"
+        );
+
+        let _ = docker
+            .remove_container(
+                nombre,
+                Some(RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await;
+    }
+
+    /// (issue #284) El auxiliar se crea, acepta `exec` (lleva la etiqueta de
+    /// fuente de copia al nacer) y se borra.
+    ///
+    /// El contrato nuevo no acepta config arbitraria: el motor resuelve imagen,
+    /// montaje y configuración a partir del contenedor destino y del `db_path`.
+    #[tokio::test]
+    #[ignore = "requiere un motor de contenedores, y el CI no levanta ninguno: se ejecuta con cargo test -- --ignored"]
+    async fn el_auxiliar_se_crea_acepta_exec_y_se_borra() {
+        use bollard::container::{
+            Config as ConfigDelContenedor, CreateContainerOptions, RemoveContainerOptions,
+            StartContainerOptions,
+        };
+        use bollard::models::HostConfig;
+
+        let socket = socket_del_motor().expect("hace falta un socket de Docker o Podman");
+        let docker = bollard::Docker::connect_with_socket(
+            &socket,
+            TIMEOUT_DEL_MOTOR.as_secs(),
+            bollard::API_DEFAULT_VERSION,
+        )
+        .expect("el socket existe, así que el cliente del arnés se construye");
+        let destino = "kesto-prueba-destino-aux-284";
+        let _ = docker
+            .remove_container(
+                destino,
+                Some(RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await;
+        docker
+            .create_container(
+                Some(CreateContainerOptions {
+                    name: destino.to_owned(),
+                    platform: None,
+                }),
+                ConfigDelContenedor {
+                    image: Some("docker.io/library/alpine:3.23".to_owned()),
+                    cmd: Some(vec!["sleep".to_owned(), "600".to_owned()]),
+                    host_config: Some(HostConfig {
+                        binds: Some(vec!["/:/datos:ro".to_owned()]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("el contenedor destino de prueba debe poder crearse");
+        docker
+            .start_container(destino, None::<StartContainerOptions<String>>)
+            .await
+            .expect("el contenedor destino de prueba debe poder arrancarse");
+
+        // La imagen del auxiliar se lee del entorno (lado motor/privilegiado).
+        unsafe { std::env::set_var("KESTO_SQLITE_IMAGE", "docker.io/library/alpine:3.23") };
+
+        let cliente = cliente_del_motor().expect("hace falta un socket de Docker o Podman");
+        let nombre = cliente
+            .crear_contenedor_auxiliar(destino, "/datos/base.db", true)
+            .await
+            .expect("el auxiliar se crea y arranca");
+
+        let (codigo, _) = ejecutar_recogiendo(&cliente, &nombre, &orden_de_shell("echo ok"))
+            .await
+            .expect("el auxiliar acepta exec: lleva la etiqueta de fuente de copia al crearlo");
+        assert_eq!(codigo, 0, "la orden de sonda debe salir con cero");
+
+        cliente
+            .borrar_contenedor_auxiliar(&nombre)
+            .await
+            .expect("el borrado del auxiliar no puede fallar");
+
+        let tras_borrar = ejecutar_recogiendo(&cliente, &nombre, &orden_de_shell("echo ok")).await;
+        assert!(
+            tras_borrar.is_err(),
+            "tras borrar, el auxiliar ya no puede aceptar un exec"
+        );
+
+        let _ = docker
+            .remove_container(
+                destino,
+                Some(RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await;
+        unsafe { std::env::remove_var("KESTO_SQLITE_IMAGE") };
     }
 
     /// Un volumen grande llega **entero**: los bytes recibidos suman lo que el comando

@@ -14,9 +14,11 @@ use std::time::Duration;
 
 use bollard::container::LogOutput;
 use bollard::container::{
-    Config as ContainerConfig, CreateContainerOptions, ListContainersOptions, StartContainerOptions,
+    Config as ContainerConfig, CreateContainerOptions, InspectContainerOptions,
+    ListContainersOptions, RemoveContainerOptions, StartContainerOptions,
 };
 use bollard::exec::{CreateExecOptions, StartExecOptions, StartExecResults};
+use bollard::models::HostConfig;
 use futures_util::StreamExt;
 use thiserror::Error;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -317,6 +319,24 @@ async fn atender_con_plazo(
                         let resultado = listar_contenedores(&docker).await;
                         (responder(&mut escritura, &resultado).await, true)
                     }
+                    SolicitudMotor::CrearAuxiliarSqlite {
+                        contenedor_destino,
+                        db_path,
+                        solo_lectura,
+                    } => {
+                        let resultado = crear_auxiliar_sqlite(
+                            &docker,
+                            &contenedor_destino,
+                            &db_path,
+                            solo_lectura,
+                        )
+                        .await;
+                        (responder(&mut escritura, &resultado).await, true)
+                    }
+                    SolicitudMotor::BorrarAuxiliar { nombre } => {
+                        let resultado = borrar_auxiliar(&docker, &nombre).await;
+                        (responder(&mut escritura, &resultado).await, true)
+                    }
                     SolicitudMotor::CrearExec { contenedor, orden, con_entrada } => {
                         let resultado = crear_exec(&docker, &contenedor, &orden, con_entrada, raiz).await;
                         if let RespuestaMotor::ExecCreado { ref id } = resultado {
@@ -472,6 +492,160 @@ async fn listar_contenedores(docker: &bollard::Docker) -> RespuestaMotor {
 async fn detener_contenedor(docker: &bollard::Docker, nombre: &str) -> RespuestaMotor {
     match docker.stop_container(nombre, None).await {
         Ok(()) => RespuestaMotor::Aceptado,
+        Err(causa) => fallo_de_docker(crate::docker::Error::del_contenedor(nombre, causa)),
+    }
+}
+
+async fn crear_auxiliar_sqlite(
+    docker: &bollard::Docker,
+    contenedor_destino: &str,
+    db_path: &str,
+    solo_lectura: bool,
+) -> RespuestaMotor {
+    // La imagen se valida aquí, en el proceso privilegiado: la API no la controla.
+    let imagen = match crate::docker::imagen_sqlite_validada(
+        std::env::var(crate::docker::ENV_KESTO_SQLITE_IMAGE)
+            .ok()
+            .as_deref(),
+    ) {
+        Ok(imagen) => imagen,
+        Err(error) => return fallo_de_docker(error),
+    };
+
+    let inspeccion = match docker
+        .inspect_container(contenedor_destino, None::<InspectContainerOptions>)
+        .await
+    {
+        Ok(inspeccion) => inspeccion,
+        Err(causa) => {
+            return fallo_de_docker(crate::docker::Error::del_contenedor(
+                contenedor_destino,
+                causa,
+            ));
+        }
+    };
+
+    let montajes: Vec<crate::docker::MontajeAuxiliar> = inspeccion
+        .mounts
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|m| {
+            let origen = m.source?;
+            let destino = m.destination?;
+            Some(crate::docker::MontajeAuxiliar { origen, destino })
+        })
+        .collect();
+
+    let montaje = match crate::docker::seleccionar_montaje_implicado(&montajes, db_path) {
+        Some(montaje) => montaje.clone(),
+        None => {
+            return fallo_de_docker(crate::docker::Error::MontajeImplicadoNoEncontrado {
+                contenedor: contenedor_destino.to_owned(),
+            });
+        }
+    };
+
+    let nombre = format!("kesto-aux-sqlite-{}", uuid::Uuid::new_v4());
+    let config = match crate::docker::construir_config_auxiliar_sqlite(
+        &nombre,
+        &imagen,
+        montaje,
+        solo_lectura,
+        contenedor_destino,
+    ) {
+        Ok(config) => config,
+        Err(error) => return fallo_de_docker(error),
+    };
+
+    let modo = if config.solo_lectura { "ro" } else { "rw" };
+    let bind = format!(
+        "{}:{}:{}",
+        config.montaje.origen, config.montaje.destino, modo
+    );
+    let configuracion = ContainerConfig {
+        image: Some(config.imagen.clone()),
+        cmd: Some(config.cmd.clone()),
+        env: Some(Vec::new()),
+        labels: Some(config.etiquetas.iter().cloned().collect()),
+        host_config: Some(HostConfig {
+            binds: Some(vec![bind]),
+            // Red deshabilitada siempre: el auxiliar no habla con nadie.
+            network_mode: Some("none".to_owned()),
+            auto_remove: Some(false),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    if let Err(causa) = docker
+        .create_container(
+            Some(CreateContainerOptions {
+                name: config.nombre.clone(),
+                platform: None,
+            }),
+            configuracion,
+        )
+        .await
+    {
+        return fallo_de_docker(crate::docker::Error::del_contenedor(&config.nombre, causa));
+    }
+    if let Err(causa) = docker
+        .start_container(&config.nombre, None::<StartContainerOptions<String>>)
+        .await
+    {
+        // Best-effort: no dejar un auxiliar creado pero sin arrancar.
+        let opciones = RemoveContainerOptions {
+            force: true,
+            ..Default::default()
+        };
+        let _ = docker
+            .remove_container(&config.nombre, Some(opciones))
+            .await;
+        return fallo_de_docker(crate::docker::Error::del_contenedor(&config.nombre, causa));
+    }
+
+    RespuestaMotor::AuxiliarCreado {
+        nombre: config.nombre,
+    }
+}
+
+async fn borrar_auxiliar(docker: &bollard::Docker, nombre: &str) -> RespuestaMotor {
+    // Solo se borran auxiliares legítimos de Kesto (etiqueta kesto.auxiliar=sqlite).
+    let inspeccion = match docker
+        .inspect_container(nombre, None::<InspectContainerOptions>)
+        .await
+    {
+        Ok(inspeccion) => inspeccion,
+        Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        }) => return RespuestaMotor::Aceptado,
+        Err(causa) => {
+            return fallo_de_docker(crate::docker::Error::del_contenedor(nombre, causa));
+        }
+    };
+
+    let es_auxiliar_sqlite = inspeccion
+        .config
+        .as_ref()
+        .and_then(|config| config.labels.as_ref())
+        .and_then(|etiquetas| etiquetas.get(crate::docker::ETIQUETA_AUXILIAR))
+        .is_some_and(|valor| valor == crate::docker::VALOR_AUXILIAR_SQLITE);
+    if !es_auxiliar_sqlite {
+        return fallo(
+            ClaseFallo::Protocolo,
+            "el contenedor no es un auxiliar sqlite de kesto",
+            None,
+        );
+    }
+
+    let opciones = RemoveContainerOptions {
+        force: true,
+        ..Default::default()
+    };
+    match docker.remove_container(nombre, Some(opciones)).await {
+        Ok(()) => RespuestaMotor::Aceptado,
+        Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        }) => RespuestaMotor::Aceptado,
         Err(causa) => fallo_de_docker(crate::docker::Error::del_contenedor(nombre, causa)),
     }
 }
