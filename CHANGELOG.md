@@ -1,4 +1,10 @@
 # Changelog
+## [0.27.0] - 2026-12-16
+
+### Features
+
+- Respaldo/restauración SQLite con contenedor auxiliar efímero (#285)
+- Release v0.27.0 (merge development for #284 sqlite auxiliary container)
 ## [0.26.0] - 2026-12-13
 
 ### Documentation
@@ -9,6 +15,10 @@
 
 - *(ui)* Sección Claves API en Ajustes para conectar agentes por MCP (#278)
 - *(mcp)* Publicar kesto-mcp en crates.io con cada release (#278)
+
+### Miscellaneous Tasks
+
+- Release v0.26.0
 ## [0.25.0] - 2026-12-07
 
 ### Features
