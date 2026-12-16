@@ -151,6 +151,60 @@ impl Cliente {
         }
     }
 
+    /// Crea y arranca el contenedor auxiliar efímero SQLite, vía el motor.
+    ///
+    /// El solicitante solo aporta el contenedor destino y el `db_path`; el motor
+    /// resuelve imagen, montajes y configuración.
+    pub async fn crear_contenedor_auxiliar(
+        &self,
+        contenedor_destino: &str,
+        db_path: &str,
+        solo_lectura: bool,
+    ) -> Result<String, Error> {
+        let mut canal = CanalCliente::abrir(&self.socket).await?;
+        canal
+            .enviar(&SolicitudMotor::CrearAuxiliarSqlite {
+                contenedor_destino: contenedor_destino.to_owned(),
+                db_path: db_path.to_owned(),
+                solo_lectura,
+            })
+            .await?;
+        match canal.esperar(self.timeout).await? {
+            RespuestaMotor::AuxiliarCreado { nombre } => Ok(nombre),
+            RespuestaMotor::Fallo {
+                clase,
+                mensaje,
+                status_code,
+            } => Err(self.del_fallo(
+                clase,
+                &mensaje,
+                status_code,
+                Some(contenedor_destino),
+                false,
+            )),
+            _ => Err(self.del_protocolo()),
+        }
+    }
+
+    /// Borra el contenedor auxiliar (idempotente), vía el motor.
+    pub async fn borrar_contenedor_auxiliar(&self, nombre: &str) -> Result<(), Error> {
+        let mut canal = CanalCliente::abrir(&self.socket).await?;
+        canal
+            .enviar(&SolicitudMotor::BorrarAuxiliar {
+                nombre: nombre.to_owned(),
+            })
+            .await?;
+        match canal.esperar(self.timeout).await? {
+            RespuestaMotor::Aceptado => Ok(()),
+            RespuestaMotor::Fallo {
+                clase,
+                mensaje,
+                status_code,
+            } => Err(self.del_fallo(clase, &mensaje, status_code, Some(nombre), false)),
+            _ => Err(self.del_protocolo()),
+        }
+    }
+
     /// Devuelve el catálogo de contenedores del daemon, incluidos los detenidos.
     ///
     /// # Errors

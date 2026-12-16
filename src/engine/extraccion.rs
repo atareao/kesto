@@ -1017,12 +1017,11 @@ pub enum Ruta {
         ///
         /// No se lleva en la [`Orden`] porque no es parte de lo que se ejecuta: es un dato del
         /// objetivo que el motor necesita para confinar el campo antes de usarlo. La comprobación
-        /// es un `readlink -f` **dentro del contenedor** —ver
-        /// [`comprobar_la_forma_canonica_del_db_path`]—, así que un target `sqlite` exige que su
-        /// contenedor traiga `readlink` **además** de `sqlite3`: la frontera del campo es el
-        /// contenedor, porque es dentro de él donde el `..` o el enlace cambian a qué fichero
-        /// llega la orden, y es la disposición de **su** sistema de ficheros la que hay que
-        /// resolver, no la de Kesto.
+        /// es un `readlink -f` **dentro del contenedor auxiliar** —ver
+        /// [`comprobar_la_forma_canonica_del_db_path`]—: el target ya no necesita traer
+        /// `readlink` ni `sqlite3`; los aporta la imagen de `KESTO_SQLITE_IMAGE`. La frontera
+        /// del campo es el sistema de ficheros del auxiliar sobre el montaje implicado, porque
+        /// es dentro de él donde el `..` o el enlace cambian a qué fichero llega la orden.
         db_path: Option<String>,
     },
     /// Un directorio del sistema de ficheros, tal como lo ve este proceso.
@@ -1306,9 +1305,9 @@ pub struct Resultado {
 ///
 /// Un contenedor sin `readlink` hace que la orden salga con un código distinto de cero, y eso se
 /// trata como cualquier otro fallo de orden: se lee lo que el contenedor dijo por su canal de
-/// error y se devuelve, sin ejecutar la orden de verdad. Es un requisito del target `sqlite` —el
-/// contenedor tiene que traer `readlink` además de `sqlite3`— y se declara en el rustdoc de
-/// [`Ruta::PorContenedor`] para que el operador sepa de dónde sale.
+/// error y se devuelve, sin ejecutar la orden de verdad. Hoy el `readlink` lo aporta el
+/// contenedor auxiliar (`KESTO_SQLITE_IMAGE`), no el target: el requisito es de la imagen
+/// auxiliar, no del contenedor destino.
 ///
 /// # Visibilidad
 ///
@@ -1370,6 +1369,22 @@ pub(crate) async fn comprobar_la_forma_canonica_del_db_path(
         }),
         Err(causa) => Err(ErrorDeExtraccion::del_transporte(contenedor, causa, dijo)),
     }
+}
+
+/// Pide al motor crear el contenedor auxiliar efímero de una operación `sqlite`.
+///
+/// El engine no lee `KESTO_SQLITE_IMAGE` ni inspecciona montajes: pasa solo el
+/// contenedor destino y el `db_path` al motor, que valida la imagen, elige el
+/// montaje implicado y construye la configuración (etiquetas/cmd/red fijos).
+pub(crate) async fn crear_auxiliar_sqlite(
+    cliente: &Cliente,
+    contenedor: &str,
+    db_path: &str,
+    solo_lectura: bool,
+) -> Result<String, crate::docker::Error> {
+    cliente
+        .crear_contenedor_auxiliar(contenedor, db_path, solo_lectura)
+        .await
 }
 
 /// Conduce el `exec`, alimenta el productor con su salida y devuelve lo que dejó.
@@ -1434,16 +1449,45 @@ pub async fn volcar(
     productor: ProductorDelVolcado,
     inactividad_maxima: Duration,
 ) -> Result<Resultado, ErrorDeExtraccion> {
-    // La comprobación de alcance del `db_path`, **antes** de la orden que lo usa: un `sqlite`
-    // cuyo `db_path` no sea su propia forma canónica dentro del contenedor no se vuelca. Va aquí
-    // y no en [`ruta`] porque necesita el contenedor —el `readlink` se ejecuta dentro de él— y
-    // [`ruta`] compone la orden sin hablar con nadie. El `None` es el de los tipos que no tienen
-    // `db_path`: una base de servidor no lleva ninguna ruta de fichero en su comando.
+    // SQLite no se vuelca en el contenedor destino: se materializa un contenedor
+    // auxiliar efímero sin red con el montaje implicado en solo lectura, se
+    // comprueba la forma canónica dentro de él y se ejecuta allí el `.dump`.
+    // El `None` es el de los tipos que no tienen `db_path`.
     if let Some(db_path) = db_path {
-        comprobar_la_forma_canonica_del_db_path(cliente, contenedor, db_path, inactividad_maxima)
-            .await?;
+        let auxiliar = crear_auxiliar_sqlite(cliente, contenedor, db_path, true)
+            .await
+            .map_err(|causa| ErrorDeExtraccion::del_transporte(contenedor, causa, String::new()))?;
+        let comprobada = comprobar_la_forma_canonica_del_db_path(
+            cliente,
+            &auxiliar,
+            db_path,
+            inactividad_maxima,
+        )
+        .await;
+        let resultado = match comprobada {
+            Ok(()) => volcar_stream(cliente, &auxiliar, orden, productor, inactividad_maxima).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = cliente.borrar_contenedor_auxiliar(&auxiliar).await {
+            tracing::warn!(
+                auxiliar = %auxiliar,
+                %error,
+                "no se pudo borrar el contenedor auxiliar tras el volcado"
+            );
+        }
+        return resultado;
     }
+    volcar_stream(cliente, contenedor, orden, productor, inactividad_maxima).await
+}
 
+/// Volcado directo por streaming en un contenedor (sin comprobación de `db_path`).
+async fn volcar_stream(
+    cliente: &Cliente,
+    contenedor: &str,
+    orden: &Orden,
+    productor: ProductorDelVolcado,
+    inactividad_maxima: Duration,
+) -> Result<Resultado, ErrorDeExtraccion> {
     let mut bytes_leidos: u64 = 0;
     let mut crudo: Vec<u8> = Vec::new();
     let mut sin_destino: Option<crate::rustic::Error> = None;
@@ -4194,24 +4238,26 @@ mod tests {
         contenedor.retirar().await;
     }
 
-    /// **Un contenedor sin `readlink` falla en voz alta**: la comprobación no se silencia.
+    /// (issue #284) Un contenedor destino sin `readlink` **no** debe bloquear un
+    /// volcado `sqlite`: la comprobación canónica y el `.dump` corren en el auxiliar
+    /// efímero (que trae `readlink` y `sqlite3`), no en el destino. El destino solo
+    /// aporta el montaje implicado.
     ///
-    /// Es el escenario «falta readlink en el contenedor»: sin el binario no se puede leer la forma
-    /// canónica, y suponer que coincide sería confiar en el campo que se está acotando. La
-    /// ejecución queda fallida —con el error del contenedor dentro, lo entregue el motor como
-    /// código distinto de cero o como fallo del transporte al arrancar el `exec`— y el volcado no
-    /// corre.
+    /// Con el contrato nuevo, el motor resuelve la imagen desde
+    /// `KESTO_SQLITE_IMAGE` y el montaje implicado desde los montajes del destino.
+    /// Este contenedor de prueba no expone un bind mount que contenga
+    /// `/datos/base.db`, así que el fallo esperado es "montaje implicado no
+    /// encontrado" (camino auxiliar), nunca un `readlink` ejecutado en el destino.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requiere un motor de contenedores, y el CI no levanta ninguno: se ejecuta con cargo test -- --ignored"]
-    async fn un_contenedor_sin_readlink_falla_la_comprobacion_sin_silenciarse() {
+    async fn un_contenedor_destino_sin_readlink_no_bloquea_el_volcado_sqlite() {
         let cliente = cliente_del_motor().expect("hace falta un socket de Docker o Podman");
         let contenedor = ContenedorDePrueba::nuevo(
-            "un_contenedor_sin_readlink_falla_la_comprobacion_sin_silenciarse",
+            "un_contenedor_destino_sin_readlink_no_bloquea_el_volcado_sqlite",
         )
         .await;
 
-        // `alpine` trae `readlink` como enlace a busybox en `/usr/bin`; se retira y la comprobación
-        // se queda sin binario.
+        // El destino pierde `readlink`: antes del #284 esto hacía fallar el volcado.
         cliente
             .ejecutar(
                 contenedor.nombre(),
@@ -4224,10 +4270,18 @@ mod tests {
             .await
             .expect("la preparación del contenedor no puede fallar por el transporte");
 
-        /// El testigo que el comando del volcado escribiría si llegara a correr.
+        /// El testigo que el comando del volcado escribiría si llegara a correr en el destino.
         const TESTIGO: &str = "/tmp/el-volcado-corrio-sin-readlink";
 
         let TunelDelVolcado { productor, .. } = tunel_de_prueba("volcado-sin-readlink.sql");
+
+        // Imagen controlada: el fallo no debe ser "imagen no configurada", sino
+        // del camino auxiliar (sin montaje implicado en este contenedor de prueba).
+        // SAFETY: test ignore ejecutado de forma controlada; no hay patrón de lock
+        // de env en el repo.
+        unsafe {
+            std::env::set_var("KESTO_SQLITE_IMAGE", "docker.io/library/alpine:3.23");
+        }
 
         let error = volcar_en_su_hilo_con_db_path(
             contenedor.nombre(),
@@ -4237,28 +4291,30 @@ mod tests {
         )
         .join()
         .expect("el hilo del `exec` no puede entrar en pánico")
-        .expect_err("sin `readlink` no se puede comprobar la forma canónica");
+        .expect_err(
+            "sin bind mount implicado, el camino auxiliar debe fallar antes de ejecutar el volcado",
+        );
 
-        match &error {
-            ErrorDeExtraccion::FormaCanonicaNoSePudoComprobar {
-                contenedor: cual, ..
-            } => {
-                assert_eq!(
-                    cual,
-                    contenedor.nombre(),
-                    "el error no nombra el contenedor"
-                );
-            }
-            // Según el motor, el binario ausente llega como código distinto de cero o como fallo
-            // del transporte al arrancar el `exec`: los dos son «el fallo del contenedor» y
-            // ninguno se silencia.
-            ErrorDeExtraccion::Transporte { .. }
-            | ErrorDeExtraccion::ContenedorQueNoEsta { .. } => {}
-            otro => panic!("sin `readlink` la comprobación tiene que fallar en voz alta: {otro:?}"),
+        unsafe {
+            std::env::remove_var("KESTO_SQLITE_IMAGE");
         }
+
+        // El fallo ya NO puede ser "readlink ausente en el destino" (el viejo contrato).
+        let mensaje = error.to_string();
+        assert!(
+            !matches!(
+                &error,
+                ErrorDeExtraccion::FormaCanonicaNoSePudoComprobar { .. }
+            ),
+            "el volcado sqlite no debe ejecutar readlink en el destino (debe usar auxiliar): {error:?}"
+        );
+        assert!(
+            mensaje.contains("montaje") || mensaje.contains("auxiliar"),
+            "el fallo debe venir del camino auxiliar (montaje/auxiliar), no del destino: {mensaje}"
+        );
         assert!(
             !corrio_el_volcado(&cliente, contenedor.nombre(), TESTIGO).await,
-            "el volcado corrió sin haberse podido comprobar la forma canónica del `db_path`"
+            "el comando del volcado no debe correr en el contenedor destino"
         );
 
         contenedor.retirar().await;

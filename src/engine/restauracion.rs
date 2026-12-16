@@ -46,8 +46,8 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReade
 use crate::db::entities::{ObjetivoDeRestauracion, TipoDeTarget};
 use crate::docker::{Canal, Cliente, Orden, Trozo};
 use crate::engine::extraccion::{
-    acumular_el_motivo, comprobar_la_forma_canonica_del_db_path, entorno_del_exec,
-    lo_que_dijo_el_contenedor, motivo_para_guardar, nombre_del_tipo, recortar,
+    acumular_el_motivo, comprobar_la_forma_canonica_del_db_path, crear_auxiliar_sqlite,
+    entorno_del_exec, lo_que_dijo_el_contenedor, motivo_para_guardar, nombre_del_tipo, recortar,
 };
 use crate::engine::frontera::{self, FronteraError};
 use crate::engine::troceador::{Instruccion, Troceador};
@@ -85,8 +85,9 @@ pub enum CaminoDeRestauracion {
         ///
         /// Es lo que hace que un `db_path` que no sea su propia forma canónica **no borre nada**:
         /// la retirada es un `rm -f`, y un `..` o un enlace en un directorio padre la llevarían a
-        /// borrar un fichero ajeno. La comprobación —un `readlink -f` dentro del contenedor, sin
-        /// `sh -c`— la conduce [`ejecutar_las_ordenes`].
+        /// borrar un fichero ajeno. La comprobación —un `readlink -f` dentro del contenedor
+        /// auxiliar, sin `sh -c`— la conduce [`ejecutar_las_ordenes`]; el target ya no necesita
+        /// traer `readlink` ni `sqlite3`.
         db_path: Option<String>,
         /// Cómo se reparte el volcado entre las órdenes: entero a la última —MariaDB y SQLite— o
         /// troceado por base —PostgreSQL—. Ver [`Reparto`] para el porqué de la diferencia.
@@ -1048,18 +1049,66 @@ pub async fn ejecutar_las_ordenes(
     volcado: LectorDelVolcado,
     inactividad_maxima: Duration,
 ) -> Result<i32, ErrorDelMotor> {
-    // La comprobación de alcance del `db_path`, **antes** de la primera orden: un `sqlite` cuyo
-    // `db_path` no sea su propia forma canónica dentro del contenedor no retira ni reimporta nada.
-    // El `None` es el de los tipos que no tienen `db_path`: una base de servidor no lleva ninguna
-    // ruta de fichero en su comando.
+    // SQLite restaura en un auxiliar efímero `rw` sin red sobre el montaje
+    // implicado: la forma canónica se comprueba dentro de él antes de retirar
+    // nada, y el auxiliar se borra siempre al salir.
     if let Some(db_path) = db_path {
-        comprobar_la_forma_canonica_del_db_path(cliente, contenedor, db_path, inactividad_maxima)
+        let auxiliar = crear_auxiliar_sqlite(cliente, contenedor, db_path, false)
             .await
             .map_err(|causa| ErrorDelMotor::Restauracion {
                 motivo: recortar(&causa.to_string()),
             })?;
+        let resultado = async {
+            comprobar_la_forma_canonica_del_db_path(
+                cliente,
+                &auxiliar,
+                db_path,
+                inactividad_maxima,
+            )
+            .await
+            .map_err(|causa| ErrorDelMotor::Restauracion {
+                motivo: recortar(&causa.to_string()),
+            })?;
+            ejecutar_las_ordenes_directas(
+                cliente,
+                &auxiliar,
+                ordenes,
+                reparto,
+                volcado,
+                inactividad_maxima,
+            )
+            .await
+        }
+        .await;
+        if let Err(error) = cliente.borrar_contenedor_auxiliar(&auxiliar).await {
+            tracing::warn!(
+                auxiliar = %auxiliar,
+                %error,
+                "no se pudo borrar el contenedor auxiliar tras la restauración"
+            );
+        }
+        return resultado;
     }
+    ejecutar_las_ordenes_directas(
+        cliente,
+        contenedor,
+        ordenes,
+        reparto,
+        volcado,
+        inactividad_maxima,
+    )
+    .await
+}
 
+/// Ejecuta las órdenes directamente en `contenedor` (sin camino SQLite auxiliar).
+async fn ejecutar_las_ordenes_directas(
+    cliente: &Cliente,
+    contenedor: &str,
+    ordenes: &[Orden],
+    reparto: Reparto,
+    volcado: LectorDelVolcado,
+    inactividad_maxima: Duration,
+) -> Result<i32, ErrorDelMotor> {
     match reparto {
         // El volcado entero va al `stdin` de la **última** orden; las de antes corren con la
         // entrada cerrada.
@@ -3821,24 +3870,27 @@ mod tests {
         hilo.join().expect("el hilo del volcado no se puede caer");
         contenedor.retirar().await;
     }
-
-    /// **Un contenedor sin `readlink` falla la comprobación en voz alta**, sin retirar nada.
+    /// (issue #284) Un contenedor destino sin `readlink` **no** debe bloquear la
+    /// restauración `sqlite`: `readlink -f`, la retirada y `sqlite3 -safe` corren
+    /// en el auxiliar efímero rw (que trae los binarios), no en el destino. El
+    /// destino solo aporta el montaje implicado, y la canonicidad se comprueba en
+    /// el camino auxiliar **antes** de retirar nada.
     ///
-    /// Es el escenario «falta readlink en el contenedor», en la restauración: sin el binario no se
-    /// puede leer la forma canónica, y suponer que coincide sería confiar en el campo que se está
-    /// acotando. El fallo llega como el motivo de la restauración —con la orden de comprobación y su
-    /// código dentro— y la retirada no corre: el fichero sigue donde estaba.
+    /// Con el contrato nuevo, el motor resuelve la imagen desde
+    /// `KESTO_SQLITE_IMAGE` y el montaje implicado desde los montajes del destino.
+    /// Este contenedor de prueba no expone un bind mount que contenga
+    /// `/datos/base.db`, así que el fallo esperado es "montaje implicado no
+    /// encontrado" (camino auxiliar), nunca un `readlink` ejecutado en el destino.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requiere un motor de contenedores, y el CI no levanta ninguno: se ejecuta con cargo test -- --ignored"]
-    async fn un_contenedor_sin_readlink_falla_la_restauracion_sin_retirar_nada() {
+    async fn un_contenedor_destino_sin_readlink_no_bloquea_la_restauracion_sqlite() {
         let cliente = cliente_del_motor().expect("hace falta un socket de Docker o Podman");
         let contenedor = contenedor_con_sqlite(
-            "un_contenedor_sin_readlink_falla_la_restauracion_sin_retirar_nada",
+            "un_contenedor_destino_sin_readlink_no_bloquea_la_restauracion_sqlite",
         )
         .await;
 
-        // `alpine` trae `readlink` como enlace a busybox en `/usr/bin`; se retira y la comprobación
-        // se queda sin binario.
+        // El destino pierde `readlink`: antes del #284 esto hacía fallar la restauración.
         cliente
             .ejecutar(
                 contenedor.nombre(),
@@ -3855,6 +3907,14 @@ mod tests {
         let TunelDeRestauracion { escritor, lector } = tunel_de_restauracion("volcado.sql", 4);
         let hilo = alimentar_el_tunel(escritor, b"-- nada\n".to_vec());
 
+        // Imagen controlada: el fallo no debe ser "imagen no configurada", sino
+        // del camino auxiliar (sin montaje implicado en este contenedor de prueba).
+        // SAFETY: test ignore ejecutado de forma controlada; no hay patrón de lock
+        // de env en el repo.
+        unsafe {
+            std::env::set_var("KESTO_SQLITE_IMAGE", "docker.io/library/alpine:3.23");
+        }
+
         let desenlace = ejecutar_las_ordenes(
             &cliente,
             contenedor.nombre(),
@@ -3866,14 +3926,24 @@ mod tests {
         )
         .await;
 
-        match desenlace {
+        unsafe {
+            std::env::remove_var("KESTO_SQLITE_IMAGE");
+        }
+
+        // El fallo ya NO puede ser "readlink ausente en el destino" (el viejo contrato).
+        match &desenlace {
             Err(ErrorDelMotor::Restauracion { motivo }) => {
                 assert!(
-                    motivo.contains("forma canónica") && motivo.contains(contenedor.nombre()),
-                    "sin `readlink` la comprobación tiene que fallar nombrando el contenedor: {motivo}"
+                    motivo.contains("montaje") || motivo.contains("auxiliar"),
+                    "el fallo debe venir del camino auxiliar (montaje/auxiliar), no del \
+                     readlink del destino: {motivo}"
                 );
             }
-            otro => panic!("sin `readlink` la comprobación tiene que fallar: {otro:?}"),
+            otro => {
+                panic!(
+                    "el camino auxiliar debe fallar antes de retirar (montaje/auxiliar): {otro:?}"
+                )
+            }
         }
 
         let sigue = texto_de_una_orden(
@@ -3884,7 +3954,7 @@ mod tests {
         .await;
         assert_eq!(
             sigue, "esta",
-            "la retirada corrió sin haberse podido comprobar la forma canónica del `db_path`"
+            "la retirada corrió sin haberse comprobado la forma canónica del `db_path` en el auxiliar"
         );
 
         hilo.join().expect("el hilo del volcado no se puede caer");

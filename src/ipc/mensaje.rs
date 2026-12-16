@@ -1,9 +1,11 @@
 //! Contrato del canal entre la API y el daemon de contenedores.
 //!
 //! La API no tiene el socket del daemon: lo único que conoce es este socket IPC y
-//! las ocho operaciones de [`SolicitudMotor`], que es una lista blanca cerrada.
+//! las diez operaciones de [`SolicitudMotor`], que es una lista blanca cerrada.
 //! Todo lo demás —el cliente HTTP del daemon, sus credenciales y su versión de
-//! API— vive en el proceso `kesto-motor`.
+//! API— vive en el proceso `kesto-motor`. La creación del auxiliar SQLite solo
+//! acepta el contenedor destino y el `db_path`; el motor construye la
+//! configuración.
 
 use std::io;
 
@@ -64,8 +66,11 @@ fn es_falso(valor: &bool) -> bool {
 
 /// Operaciones que la API puede pedir al motor.
 ///
-/// Ocho y solo ocho: cualquier otra operación sobre el daemon queda fuera del
-/// alcance del proceso de la API, aunque el motor sea capaz de hacerla.
+/// Diez y solo diez: cualquier otra operación sobre el daemon queda fuera del
+/// alcance del proceso de la API, aunque el motor sea capaz de hacerla. La
+/// creación del auxiliar SQLite recibe solo los datos controlados por el
+/// solicitante (contenedor destino y `db_path`); imagen, montaje, etiquetas,
+/// comando y red los decide el motor.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum SolicitudMotor {
     /// Latido: el motor contesta si puede hablar con el daemon.
@@ -120,6 +125,25 @@ pub enum SolicitudMotor {
         /// Trozo de entrada, o `None` cuando se acabó el volcado.
         entrada: Option<Vec<u8>>,
     },
+    /// Crea y arranca un contenedor auxiliar efímero SQLite para una operación.
+    ///
+    /// El solicitante solo aporta el contenedor destino y la ruta de la base; el
+    /// motor valida `KESTO_SQLITE_IMAGE`, inspecciona los montajes, elige el
+    /// implicado y construye la configuración (imagen, etiquetas, comando y red
+    /// deshabilitada forzados) sin aceptar nada de eso desde la API.
+    CrearAuxiliarSqlite {
+        /// Nombre del contenedor destino cuya base se va a operar.
+        contenedor_destino: String,
+        /// Ruta de la base dentro del contenedor destino.
+        db_path: String,
+        /// `true` en backup (montaje de solo lectura), `false` en restauración.
+        solo_lectura: bool,
+    },
+    /// Borra un contenedor auxiliar (idempotente si ya no existe).
+    BorrarAuxiliar {
+        /// Nombre del auxiliar.
+        nombre: String,
+    },
 }
 
 /// Un contenedor del catálogo que el motor entrega a la API.
@@ -145,6 +169,11 @@ pub enum RespuestaMotor {
     Catalogo {
         /// Contenedores en marcha y detenidos.
         contenedores: Vec<ContenedorIpc>,
+    },
+    /// Un contenedor auxiliar SQLite se creó y arrancó.
+    AuxiliarCreado {
+        /// Nombre del auxiliar creado.
+        nombre: String,
     },
     /// Un `exec` acaba de crearse.
     ExecCreado {
@@ -445,18 +474,25 @@ mod pruebas {
         );
     }
 
-    /// La lista blanca sigue cerrada: la orden nueva entra y una inventada no.
+    /// SEC-06: la lista blanca sigue cerrada y el contrato del auxiliar es reducido.
+    ///
+    /// La API solo puede pedir estas diez operaciones. `CrearAuxiliarSqlite` recibe
+    /// únicamente `contenedor_destino`, `db_path` y `solo_lectura`: no acepta imagen,
+    /// montaje, etiquetas, comando ni red desde el solicitante. `MontajesDelContenedor`
+    /// ya no existe como operación IPC.
     #[test]
-    fn la_lista_blanca_admite_ocho_ordenes_y_rechaza_la_novena() {
+    fn la_lista_blanca_admite_diez_ordenes_y_rechaza_lo_demas() {
         let permitidas = [
             "\"Comprobar\"",
             "{\"CrearContenedor\":{\"nombre\":\"c\",\"imagen\":\"i\",\"etiquetas\":[]}}",
             "{\"IniciarContenedor\":{\"nombre\":\"c\"}}",
             "{\"DetenerContenedor\":{\"nombre\":\"c\"}}",
+            "\"ListarContenedores\"",
             "{\"CrearExec\":{\"contenedor\":\"c\",\"orden\":{\"cmd\":[],\"env\":[]},\"con_entrada\":false}}",
             "{\"InspeccionarExec\":{\"id\":\"e\"}}",
             "{\"IniciarExec\":{\"id\":\"e\",\"entrada\":null}}",
-            "\"ListarContenedores\"",
+            "{\"CrearAuxiliarSqlite\":{\"contenedor_destino\":\"c\",\"db_path\":\"/datos/base.db\",\"solo_lectura\":true}}",
+            "{\"BorrarAuxiliar\":{\"nombre\":\"kesto-aux-sqlite-x\"}}",
         ];
         for texto in permitidas {
             let descodificado: Result<super::SolicitudMotor, _> = serde_json::from_str(texto);
@@ -466,11 +502,19 @@ mod pruebas {
             );
         }
 
-        let intrusa: Result<super::SolicitudMotor, _> =
-            serde_json::from_str("\"BorrarContenedores\"");
-        assert!(
-            intrusa.is_err(),
-            "una orden fuera de la lista blanca fue aceptada"
-        );
+        let intrusas = [
+            "\"BorrarContenedores\"",
+            "\"MontajesDelContenedor\"",
+            "{\"MontajesDelContenedor\":{\"nombre\":\"c\"}}",
+            // Config arbitraria: el contrato reducido ya no la acepta.
+            "{\"CrearAuxiliarSqlite\":{\"config\":{\"imagen\":\"i\",\"nombre\":\"n\",\"montaje\":{\"origen\":\"/\",\"destino\":\"/d\"},\"solo_lectura\":true,\"sin_red\":false,\"etiquetas\":[],\"cmd\":[\"sh\"]}}}",
+        ];
+        for texto in intrusas {
+            let descodificado: Result<super::SolicitudMotor, _> = serde_json::from_str(texto);
+            assert!(
+                descodificado.is_err(),
+                "una orden fuera de la lista blanca (o con forma insegura) fue aceptada: {texto}"
+            );
+        }
     }
 }
