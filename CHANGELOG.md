@@ -1,9 +1,15 @@
 # Changelog
+## [0.27.3] - 2026-12-16
+
+### Bug Fixes
+
+- Alinea tests sqlite ignorados con el flujo auxiliar sin bind mount
 ## [0.27.2] - 2026-12-16
 
 ### Miscellaneous Tasks
 
 - Añade KESTO_SQLITE_IMAGE al job E2E
+- Release v0.27.2
 ## [0.27.1] - 2026-12-16
 
 ### Bug Fixes

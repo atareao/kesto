@@ -1,6 +1,6 @@
 [package]
 name = "kesto-mcp"
-version = "0.27.2"
+version = "0.27.3"
 edition = "2024"
 description = "Servidor MCP de Kesto: deja a un agente leer el estado de las copias y lanzar una, hablando con la API por HTTP."
 license = "MIT"
