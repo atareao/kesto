@@ -25,6 +25,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::Instant;
+use tracing::error as tracing_error;
 
 use crate::ipc::{
     CanalIpc, ClaseFallo, ContenedorIpc, Error as ErrorIpc, RespuestaMotor, SolicitudMotor,
@@ -873,7 +874,7 @@ fn fallo(clase: ClaseFallo, mensaje: &str, status_code: Option<u16>) -> Respuest
 /// llevar fragmentos de una URL con credenciales. Nada de eso puede cruzar el
 /// canal hacia la API: se envía la familia del fallo, el código HTTP cuando lo
 /// hay y un mensaje fijo que no interpola la causa.
-fn fallo_de_docker(error: crate::docker::Error) -> RespuestaMotor {
+pub(crate) fn fallo_de_docker(error: crate::docker::Error) -> RespuestaMotor {
     match error {
         crate::docker::Error::MotorContesta { status_code, .. } => fallo(
             ClaseFallo::Contenedor,
@@ -900,11 +901,42 @@ fn fallo_de_docker(error: crate::docker::Error) -> RespuestaMotor {
             "la orden de restauración dejó de producir salida",
             None,
         ),
-        _ => fallo(
+        crate::docker::Error::ImagenSqliteNoConfigurada => fallo(
             ClaseFallo::Motor,
-            "el motor de contenedores no está disponible",
+            "la variable de entorno KESTO_SQLITE_IMAGE no está configurada",
             None,
         ),
+        _ => {
+            // No registrar socket ni URLs con credenciales en el registro.
+            match &error {
+                crate::docker::Error::MotorNoDisponible { .. } => {
+                    tracing_error!(
+                        "error del motor de contenedores: variante=MotorNoDisponible (socket redactado)"
+                    );
+                }
+                crate::docker::Error::MotorNoContesta { .. } => {
+                    tracing_error!(
+                        "error del motor de contenedores: variante=MotorNoContesta (causa redactada)"
+                    );
+                }
+                crate::docker::Error::SocketInexistente { .. } => {
+                    tracing_error!(
+                        "error del motor de contenedores: variante=SocketInexistente (socket redactado)"
+                    );
+                }
+                otro => {
+                    tracing_error!(
+                        "error inesperado del motor de contenedores: variante={:?}",
+                        otro
+                    );
+                }
+            }
+            fallo(
+                ClaseFallo::Motor,
+                "el motor de contenedores no está disponible",
+                None,
+            )
+        }
     }
 }
 
@@ -1116,6 +1148,8 @@ mod pruebas {
             .expect("conecta al IPC del motor");
         let cuerpo = serde_json::to_vec(&SolicitudMotor::DetenerContenedor {
             nombre: "no-autorizado".to_owned(),
+            target: None,
+            por_tarea: false,
         })
         .expect("serializa la solicitud");
         escribir(&mut canal, &cuerpo)
@@ -1278,6 +1312,18 @@ mod pruebas {
         assert!(
             !mensaje.contains("/run/secreto") && !mensaje.contains("CLAVE"),
             "la respuesta IPC publicó la ruta o la credencial: {mensaje}"
+        );
+    }
+
+    #[test]
+    fn fallo_de_docker_con_imagen_sqlite_no_configurada() {
+        let respuesta = fallo_de_docker(crate::docker::Error::ImagenSqliteNoConfigurada);
+        let RespuestaMotor::Fallo { mensaje, .. } = respuesta else {
+            panic!("esperábamos un fallo del contrato");
+        };
+        assert!(
+            mensaje.contains("KESTO_SQLITE_IMAGE"),
+            "el mensaje debe nombrar la variable KESTO_SQLITE_IMAGE, got: {mensaje}"
         );
     }
 
