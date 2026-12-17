@@ -26,7 +26,7 @@ El E2E `copia_y_restauracion_de_sqlite_conserva_la_base` falla de forma determin
 - [x] T6 O6: montaje del directorio de datos en el escenario + bind rw + imagen auxiliar con `sqlite3`; huecos de `94e0a61` cerrados (`68454db`).
 - [x] T7 O4: E2E local verde del escenario SQLite (verificado por el director).
 - [x] T8 Auditoría final `@rust-reviewer` de `development..68454db`: APROBADO.
-- [ ] T9 Cierre: commit de artefactos, push, PR a `development`, CI verde; evidencia en el issue #289; `docs/FEATURE-072-diagnostico-motor-e2e.md`; renombrar este plan a `PLAN-072-COMPLETED.md`; archivar el change OpenSpec.
+- [x] T9 Cierre: artefactos pusheados (`a4b3189`), fix de tests `e1920fe`, PR #290 a `development` con CI verde (run 50062159653); evidencia en el issue #289; `docs/FEATURE-072-diagnostico-motor-e2e.md`; renombrar este plan a `PLAN-072-COMPLETED.md`; archivar el change OpenSpec.
 
 ## Riesgos
 - La imagen del auxiliar sin `sqlite3` haría fallar el `.dump` («executable file not found»): la batería la garantiza con imagen derivada.
