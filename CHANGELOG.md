@@ -1,9 +1,22 @@
 # Changelog
+## [0.28.0] - 2026-12-17
+
+### Features
+
+- *(api)* Add create scope for API tokens (#283)
+
+### Miscellaneous Tasks
+
+- *(plans)* Marca PLAN-071 como completado (#286)
 ## [0.27.3] - 2026-12-16
 
 ### Bug Fixes
 
 - Alinea tests sqlite ignorados con el flujo auxiliar sin bind mount
+
+### Miscellaneous Tasks
+
+- Release v0.27.3
 ## [0.27.2] - 2026-12-16
 
 ### Miscellaneous Tasks
