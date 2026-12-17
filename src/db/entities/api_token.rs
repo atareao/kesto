@@ -28,15 +28,18 @@ use crate::db::DbError;
 
 /// Un permiso del vocabulario cerrado de un token.
 ///
-/// Son dos y no más: `read` cubre las lecturas y `run`, las lecturas **y** las acciones que
-/// disparan trabajo. No hay ningún scope que habilite restaurar ni borrar: esas operaciones
-/// quedan fuera del alcance de cualquier token por diseño, así que no tienen palabra aquí.
+/// Son tres y no más: `read` cubre las lecturas, `run` cubre las lecturas y las acciones
+/// que disparan trabajo, y `create` habilita el alta de recursos (repositorios, targets y jobs).
+/// No hay ningún scope que habilite restaurar ni borrar: esas operaciones quedan fuera
+/// del alcance de cualquier token por diseño, así que no tienen palabra aquí.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
     /// Consultar el estado sin modificarlo.
     Read,
     /// Disparar trabajo: lanzar una copia y comprobar la salud de un repositorio.
     Run,
+    /// Dar de alta un recurso: crear un repositorio, target o job.
+    Create,
 }
 
 impl Scope {
@@ -45,6 +48,7 @@ impl Scope {
         match self {
             Scope::Read => "read",
             Scope::Run => "run",
+            Scope::Create => "create",
         }
     }
 
@@ -53,6 +57,7 @@ impl Scope {
         match texto {
             "read" => Some(Scope::Read),
             "run" => Some(Scope::Run),
+            "create" => Some(Scope::Create),
             _ => None,
         }
     }
@@ -61,9 +66,9 @@ impl Scope {
 /// El texto canónico con el que se guarda un conjunto de scopes, o `None` si no hay ninguno.
 ///
 /// El orden es **siempre** el mismo —la lectura primero— y las repeticiones no caben: el
-/// `CHECK` del DDL acepta `read`, `run` y `read,run`, así que el texto canónico es lo que
-/// hace que un conjunto se escriba de una sola forma y que dos filas con los mismos permisos
-/// no se distingan por cómo se escribieron.
+/// `CHECK` del DDL acepta `read`, `run`, `create` y sus combinaciones, así que el texto canónico
+/// es lo que hace que un conjunto se escriba de una sola forma y que dos filas con los mismos
+/// permisos no se distingan por cómo se escribieron.
 ///
 /// Un conjunto **vacío** no tiene texto canónico: devolver `""` sería devolver un valor que el
 /// `CHECK` rechaza, y dejar que lo escriba la base obligaría a que el rechazo dependiera de la
@@ -76,6 +81,9 @@ pub fn scopes_a_texto(scopes: &[Scope]) -> Option<String> {
     }
     if scopes.contains(&Scope::Run) {
         partes.push(Scope::Run.texto());
+    }
+    if scopes.contains(&Scope::Create) {
+        partes.push(Scope::Create.texto());
     }
 
     if partes.is_empty() {
@@ -151,8 +159,11 @@ impl TokenDeApi {
     ///
     /// `run` cubre las lecturas —el contrato lo dice—, así que un token de acción puede
     /// consultar lo que va a accionar sin que haga falta concederle además `read`.
+    /// `create` es un superconjunto jerárquico: cubre `read` y `run` implícitamente,
+    /// así que cualquier token `create` también tiene `read` y `run`.
     pub fn tiene(&self, requerido: Scope) -> bool {
         self.scopes.iter().any(|concedido| match concedido {
+            Scope::Create => matches!(requerido, Scope::Read | Scope::Run | Scope::Create),
             Scope::Run => matches!(requerido, Scope::Read | Scope::Run),
             Scope::Read => requerido == Scope::Read,
         })

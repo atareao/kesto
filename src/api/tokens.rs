@@ -268,13 +268,14 @@ fn nombre_del_cable(nombre: &str) -> Result<String, AppError> {
 
 /// Traduce y valida los scopes del cable.
 ///
-/// Tienen que ser uno o más del vocabulario cerrado —`read`, `run`— y nada más: un valor fuera
+/// Tienen que ser uno o más del vocabulario cerrado —`read`, `run`, `create`— y nada más: un valor fuera
 /// de él contesta `400` nombrando el campo y sin repetir el valor. Las repeticiones no son un
 /// error y se colapsan, porque el permiso es un **conjunto**.
 fn scopes_del_cable(textos: &[String]) -> Result<Vec<Scope>, AppError> {
     if textos.is_empty() {
         return Err(AppError::InvalidInput(
-            "el campo `scopes` tiene que traer al menos un permiso: `read` o `run`".to_owned(),
+            "el campo `scopes` tiene que traer al menos un permiso: `read`, `run` o `create`"
+                .to_owned(),
         ));
     }
 
@@ -283,7 +284,8 @@ fn scopes_del_cable(textos: &[String]) -> Result<Vec<Scope>, AppError> {
     for texto in textos {
         let scope = Scope::desde_texto(texto).ok_or_else(|| {
             AppError::InvalidInput(
-                "el campo `scopes` no admite ese valor: se espera `read` o `run`".to_owned(),
+                "el campo `scopes` no admite ese valor: se espera `read`, `run` o `create`"
+                    .to_owned(),
             )
         })?;
 
