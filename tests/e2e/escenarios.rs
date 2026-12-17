@@ -188,6 +188,7 @@ async fn mariadb_con_etiqueta(mundo: &mut Mundo, sufijo: &str, fuente_de_copia: 
             env: &[&contrasena, &base],
             puerto: None,
             montaje: None,
+            montaje_solo_lectura: true,
             // Se copia de ella y se restaura en ella, así que el motor tiene que poder crear
             // `exec` en su interior: se declara fuente de copia. La prueba negativa la deja sin
             // etiqueta a propósito.
@@ -296,6 +297,7 @@ async fn postgres_arrancado(mundo: &mut Mundo, sufijo: &str) -> String {
             env: &[&contrasena, &base],
             puerto: None,
             montaje: None,
+            montaje_solo_lectura: true,
             // Se copia de ella y se restaura en ella: se declara fuente de copia.
             fuente_de_copia: true,
         })
@@ -453,9 +455,19 @@ const BASE_SQLITE: &str = "/datos/base.db";
 ///
 /// `alpine` no trae el binario, así que se instala al arrancar; la espera sondea el binario
 /// —no el contenedor—, que es lo que la extracción necesita de verdad.
+///
+/// El fichero de la base vive en un directorio del host montado en `/datos` (lectura-escritura):
+/// la extracción SQLite (#285) materializa un auxiliar con el **montaje implicado** que cubre
+/// `db_path` en solo lectura, así que la ruta de la base ha de estar respaldada por un montaje
+/// real del contenedor fuente —no por su capa editable— o `seleccionar_montaje_implicado` no
+/// encuentra nada (`MontajeImplicadoNoEncontrado`).
 async fn alpine_con_sqlite(mundo: &mut Mundo, sufijo: &str) -> String {
     let nombre = mundo.nombre_de_contenedor(sufijo);
     let imagen = imagen_de_alpine();
+    let datos = mundo.trabajo("sqlite", &format!("{sufijo}-datos"));
+    let datos_host = datos
+        .to_str()
+        .expect("la ruta del directorio de datos es UTF-8");
 
     mundo
         .contenedor(Receta {
@@ -468,7 +480,8 @@ async fn alpine_con_sqlite(mundo: &mut Mundo, sufijo: &str) -> String {
             ],
             env: &[],
             puerto: None,
-            montaje: None,
+            montaje: Some((datos_host, "/datos")),
+            montaje_solo_lectura: false,
             // Se copia de ella y se restaura en ella: se declara fuente de copia.
             fuente_de_copia: true,
         })
@@ -672,6 +685,7 @@ async fn postgres_sin_restrict_arrancado(mundo: &mut Mundo, sufijo: &str, imagen
             env: &[&contrasena, &base],
             puerto: None,
             montaje: None,
+            montaje_solo_lectura: true,
             // Se copia de ella y se restaura en ella: se declara fuente de copia.
             fuente_de_copia: true,
         })
@@ -2063,6 +2077,7 @@ async fn un_contenedor_que_no_drena_su_stdin_no_cuelga_la_restauracion() {
             env: &[],
             puerto: None,
             montaje: None,
+            montaje_solo_lectura: true,
             // Es el destino de la restauración, así que el motor tiene que poder crear un
             // `exec` en él: se declara fuente de copia.
             fuente_de_copia: true,
