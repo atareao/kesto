@@ -275,6 +275,25 @@ pub fn resolver_el_socket(valor: Option<&str>) -> Result<String, String> {
     Ok(valor.to_owned())
 }
 
+/// Resuelve la variable `KESTO_SQLITE_IMAGE` del entorno.
+///
+/// Es una función pura —recibe el valor, no lee el entorno— para que el escenario «sin imagen
+/// SQLite no se finge éxito» pueda afirmarla con un valor inventado.
+///
+/// # Errors
+///
+/// Devuelve el motivo cuando la variable falta, viene vacía o solo contiene espacios. El motivo
+/// **nombra la variable** y da un ejemplo de valor esperado, p. ej. `docker.io/library/alpine:3.23`.
+pub fn resolver_imagen_sqlite(valor: Option<&str>) -> Result<String, String> {
+    let Some(valor) = valor.map(str::trim).filter(|valor| !valor.is_empty()) else {
+        return Err(format!(
+            "la batería necesita `KESTO_SQLITE_IMAGE` en el entorno: fíjala en \
+             `docker.io/library/alpine:3.23` (u otra imagen validada) y vuelve a lanzarla"
+        ));
+    };
+    Ok(valor.to_owned())
+}
+
 /// Un puerto libre de `127.0.0.1`.
 ///
 /// Se reserva y se suelta: lo que se le pide al sistema es un número que no esté ocupado
@@ -2334,6 +2353,60 @@ mod tests {
         assert!(
             motivo.contains(&ultimo),
             "el motivo es el último del sondeo (`{ultimo}`), no uno anterior: {motivo}"
+        );
+    }
+
+    /// Pruebas unitarias de [`resolver_imagen_sqlite`].
+    #[test]
+    fn resolver_imagen_sqlite_ausente_devuelve_error() {
+        let respuesta = resolver_imagen_sqlite(None);
+        assert!(
+            respuesta.is_err(),
+            "debe fallar cuando la variable está ausente"
+        );
+        let err = respuesta.unwrap();
+        assert!(
+            err.contains("KESTO_SQLITE_IMAGE"),
+            "el motivo debe nombrar KESTO_SQLITE_IMAGE, got: {err}"
+        );
+    }
+
+    #[test]
+    fn resolver_imagen_sqlite_vacía_devuelve_error() {
+        let respuesta = resolver_imagen_sqlite(Some(""));
+        assert!(
+            respuesta.is_err(),
+            "debe fallar cuando la variable está vacía"
+        );
+        let err = respuesta.unwrap();
+        assert!(
+            err.contains("KESTO_SQLITE_IMAGE"),
+            "el motivo debe nombrar KESTO_SQLITE_IMAGE, got: {err}"
+        );
+    }
+
+    #[test]
+    fn resolver_imagen_sqlite_solo_espacios_devuelve_error() {
+        let respuesta = resolver_imagen_sqlite(Some("   "));
+        assert!(
+            respuesta.is_err(),
+            "debe fallar cuando la variable solo tiene espacios"
+        );
+        let err = respuesta.unwrap();
+        assert!(
+            err.contains("KESTO_SQLITE_IMAGE"),
+            "el motivo debe nombrar KESTO_SQLITE_IMAGE, got: {err}"
+        );
+    }
+
+    #[test]
+    fn resolver_imagen_sqlite_valida_ok() {
+        let respuesta = resolver_imagen_sqlite(Some("docker.io/library/alpine:3.23"));
+        assert!(respuesta.is_ok(), "debe aceptar una imagen válida");
+        assert_eq!(
+            respuesta.unwrap(),
+            "docker.io/library/alpine:3.23",
+            "el valor devuelto debe ser la imagen esperada"
         );
     }
 }
