@@ -148,8 +148,14 @@ async fn con_token(
     match acceso_con_token(request.method(), request.uri().path()) {
         Acceso::Lectura if token.tiene(Scope::Read) => {}
         Acceso::Accion if token.tiene(Scope::Run) => {}
+        Acceso::Alta if token.tiene(Scope::Create) => {}
         // El token vale pero no llega: es un `403` y no un `401`.
         Acceso::Lectura | Acceso::Accion => {
+            return AppError::Forbidden(SCOPE_INSUFICIENTE.to_owned()).into_response();
+        }
+        // El token tiene create pero no alcanza el alta (should not happen with current logic,
+        // but kept for exhaustiveness).
+        Acceso::Alta => {
             return AppError::Forbidden(SCOPE_INSUFICIENTE.to_owned()).into_response();
         }
         // Y ninguna credencial de este tipo alcanza estas rutas.
@@ -248,6 +254,8 @@ enum Acceso {
     Lectura,
     /// Accionar: dispara trabajo y exige `run`.
     Accion,
+    /// Dar de alta un recurso (solo con scope `create`).
+    Alta,
     /// Fuera del alcance de cualquier token.
     Vetado,
 }
@@ -261,12 +269,17 @@ enum Acceso {
 /// apuntar.
 ///
 /// Y lo que un token alcanza es **solo lo que dispara trabajo**: lanzar una copia y comprobar la
-/// salud de un repositorio —de uno o de todos—. El alta y la edición de recursos quedan fuera
-/// aunque `run` suene a «puede hacer cosas»: un token `run` filtrado que pudiera dar de alta un
-/// repositorio le daría al atacante un sitio donde apuntar sus propias credenciales, así que
-/// esas rutas piden sesión. Ningún token restaura ni borra —`DELETE` ni siquiera figura— y la
-/// gestión de credenciales —`/api/v1/tokens`— tampoco: un token que pudiera emitir otro sería
-/// una vía de escalada.
+/// salud de un repositorio —de uno o de todos—. El alta de un recurso ahora está admitida
+/// si el token tiene scope `create`; nace vetada para `read`/`run`. El propio doc-comment lo dice:
+/// «*No hay ningún scope que habilite restaurar ni borrar: esas operaciones quedan fuera del alcance
+/// de cualquier token por diseño*». La edición y borrado de recursos (PUT/DELETE) también requiere
+/// decisión explícita aparte, aunque se discuta si `create` debería cubrirlas.
+///
+/// Las clases de acceso:
+/// - `Lectura`: GET / HEAD sobre recursos listados o de salud.
+/// - `Accion`: POST que dispara trabajo (lanzar tarea, health check).
+/// - `Alta`: POST sin cola sobre `repositories`/`targets`/`jobs`, requiere scope `create`.
+/// - `Vetado`: todo lo no explicitamente listado aquí.
 fn acceso_con_token(metodo: &axum::http::Method, ruta: &str) -> Acceso {
     let Some(resto) = ruta.strip_prefix("/api/v1/") else {
         return Acceso::Vetado;
@@ -289,14 +302,17 @@ fn acceso_con_token(metodo: &axum::http::Method, ruta: &str) -> Acceso {
         },
         // Las acciones que disparan trabajo, y **solo** ésas: el disparo de una tarea y la
         // comprobación de salud de un repositorio —de uno o de todos, que las dos lanzan el
-        // trabajo de comprobación—. El alta de un recurso (`POST` sin cola) no entra: nace vetada.
+        // trabajo de comprobación—. El alta de un recurso (`POST` sin cola) ahora está
+        // admitida si el token tiene scope `create`; nace vetada para `read`/`run`.
         "POST" => match (recurso, cola) {
+            ("repositories" | "targets" | "jobs", []) => Acceso::Alta,
             ("repositories", ["health"]) | ("repositories", [_, "health"]) => Acceso::Accion,
             ("jobs", [_, "run"]) => Acceso::Accion,
             _ => Acceso::Vetado,
         },
-        // Todo lo demás —`PUT`, `DELETE`, la restauración, el alta de recursos, la gestión de
-        // tokens— queda fuera: no hay ningún scope que lo habilite.
+        // Todo lo demás —`PUT`, `DELETE`, la restauración, la gestión de tokens— queda fuera:
+        // no hay ningún scope que lo habilite (aunque `create` cubre `run`/`read`, la edición
+        // y borrado de recursos requiere decisión explícita aparte).
         _ => Acceso::Vetado,
     }
 }
@@ -807,6 +823,33 @@ mod tests {
         }
     }
 
+    /// Prueba que un token con scope `create` puede dar de alta recursos.
+    ///
+    /// Verifica que POST /api/v1/repositories, /targets y /jobs no devuelven 403
+    /// cuando el token tiene scope `create` (aunque el alta pueda fallar por otros motivos).
+    #[tokio::test]
+    async fn un_token_con_create_pued_de_alta() {
+        let estado = estado().await;
+        let router = router(&estado).await;
+        let token = token_con(&estado, &[Scope::Create]).await;
+
+        for (donde, ruta) in [
+            ("el alta de un repositorio", "/api/v1/repositories"),
+            ("el alta de un target", "/api/v1/targets"),
+            ("el alta de una tarea", "/api/v1/jobs"),
+        ] {
+            let respuesta = post_with_bearer(router.clone(), ruta, &token).await;
+            // El scope `create` quita el 403 de la lista blanca: la petición no debe
+            // ser vetada por falta de permiso, aunque el alta pueda fallar por campos
+            // faltantes u otros motivos de negocio.
+            assert!(
+                !respuesta.status().is_client_error()
+                    || respuesta.status() != StatusCode::FORBIDDEN,
+                "{donde} con scope `create` no debe devolver 403 por falta de permiso"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn ningun_token_restaura_ni_borra_ni_gestiona_credenciales() {
         // api-tokens: «Ningún token restaura ni borra» y «Un token no puede crear otro token».
@@ -918,14 +961,18 @@ mod tests {
     ///
     /// Es una prueba de la función pura: solo entran las acciones que **disparan trabajo** —
     /// lanzar una copia y comprobar la salud de un repositorio, de uno o de todos, que las dos
-    /// piden `run`—, las lecturas piden `read` y todo lo demás queda vetado. En particular el
-    /// alta y la edición de recursos (`POST` sin cola y `PUT`) quedan **fuera**: un token, por
-    /// mucho `run` que tenga, no da de alta un repositorio ni retoca una tarea.
+    /// piden `run`—, las lecturas piden `read` y todo lo demás queda vetado. En particular:
+    ///
+    /// - `Lectura`: GET sobre recursos listados o de salud.
+    /// - `Accion`: POST que dispara trabajo (lanzar tarea, health check).
+    /// - `Alta`: POST sin cola sobre `repositories`/`targets`/`jobs`, requiere scope `create`.
+    /// - `Vetado`: todo lo no explicitamente listado aquí como `Lectura`, `Accion` o `Alta`.
     #[test]
     fn la_lista_blanca_decide_por_metodo_y_ruta() {
         use axum::http::Method;
 
         for (metodo, ruta, esperado) in [
+            // Lecturas: siempre admitidas
             (Method::GET, "/api/v1/health", Acceso::Lectura),
             (Method::GET, "/api/v1/events", Acceso::Lectura),
             (Method::GET, "/api/v1/executions", Acceso::Lectura),
@@ -935,6 +982,7 @@ mod tests {
             (Method::GET, "/api/v1/repositories/{id}", Acceso::Lectura),
             (Method::GET, "/api/v1/targets/{id}", Acceso::Lectura),
             (Method::GET, "/api/v1/jobs/{id}", Acceso::Lectura),
+            // Acciones: POST que disparan trabajo
             (Method::POST, "/api/v1/repositories/health", Acceso::Accion),
             (
                 Method::POST,
@@ -942,16 +990,18 @@ mod tests {
                 Acceso::Accion,
             ),
             (Method::POST, "/api/v1/jobs/{id}/run", Acceso::Accion),
-            // Lo que crea o modifica estado no está al alcance de ningún token.
-            (Method::POST, "/api/v1/repositories", Acceso::Vetado),
-            (Method::POST, "/api/v1/targets", Acceso::Vetado),
-            (Method::POST, "/api/v1/jobs", Acceso::Vetado),
+            // Alta de recursos: ahora admitida con scope `create`
+            (Method::POST, "/api/v1/repositories", Acceso::Alta),
+            (Method::POST, "/api/v1/targets", Acceso::Alta),
+            (Method::POST, "/api/v1/jobs", Acceso::Alta),
+            // Estado-modificando operaciones fuera del alcance de read/run
             (Method::PUT, "/api/v1/repositories/{id}", Acceso::Vetado),
             (Method::PUT, "/api/v1/targets/{id}", Acceso::Vetado),
             (Method::PUT, "/api/v1/jobs/{id}", Acceso::Vetado),
             (Method::DELETE, "/api/v1/repositories/{id}", Acceso::Vetado),
             (Method::DELETE, "/api/v1/targets/{id}", Acceso::Vetado),
             (Method::DELETE, "/api/v1/jobs/{id}", Acceso::Vetado),
+            // Gestión de tokens y restauración fuera del alcance
             (
                 Method::POST,
                 "/api/v1/snapshots/{id}/restore",
