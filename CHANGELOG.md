@@ -1,4 +1,21 @@
 # Changelog
+## [0.28.1] - 2026-12-17
+
+### Bug Fixes
+
+- Diagnostica y reenvía KESTO_SQLITE_IMAGE al motor E2E
+- Cablea KESTO_SQLITE_IMAGE al motor y redacta socket en el catch-all
+- Monta el directorio de datos en el escenario E2E de SQLite
+
+### Documentation
+
+- Artefactos OpenSpec, plan y feature doc del issue #289
+- Cierre del issue #289 — plan completado y checkboxes finales
+- Archiva el change OpenSpec diagnostico-motor-e2e en specs/
+
+### Testing
+
+- Usa unwrap_err en los tests del resolver de la imagen SQLite
 ## [0.28.0] - 2026-12-17
 
 ### Features
@@ -8,6 +25,7 @@
 ### Miscellaneous Tasks
 
 - *(plans)* Marca PLAN-071 como completado (#286)
+- Release v0.28.0
 ## [0.27.3] - 2026-12-16
 
 ### Bug Fixes
