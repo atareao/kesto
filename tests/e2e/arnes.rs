@@ -1182,6 +1182,11 @@ impl Kesto {
         // `cargo test --features e2e` no construye el motor: tiene `required-features = ["motor"]`.
         let motor_bin =
             std::env::var("KESTO_MOTOR_BIN").unwrap_or_else(|_| "target/debug/kesto-motor".into());
+
+        // Resuelve y reenvía KESTO_SQLITE_IMAGE al motor. Si falta o viene vacía,
+        // aborta la batería con motivo claro (igual que DOCKER_HOST).
+        let sqlite_imagen =
+            resolver_imagen_sqlite(std::env::var("KESTO_SQLITE_IMAGE").ok().as_deref())?;
         let mut motor = Command::new(&motor_bin)
             .env_clear()
             .env(ENV_DOCKER_HOST, socket)
@@ -1190,6 +1195,7 @@ impl Kesto {
             .env("KESTO_API_UID", uid_api.to_string())
             .env("KESTO_BACKUP_ROOT", &raiz_de_copias)
             .env("RUST_LOG", "info")
+            .env("KESTO_SQLITE_IMAGE", sqlite_imagen)
             .stdin(Stdio::null())
             .stdout(registro_motor_salida)
             .stderr(registro_motor_error)

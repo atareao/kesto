@@ -910,6 +910,9 @@ fn fallo_de_docker(error: crate::docker::Error) -> RespuestaMotor {
             // No registrar socket ni URLs con credenciales en el registro.
             match &error {
                 crate::docker::Error::MotorNoDisponible { .. } => {
+                    eprintln!(
+                        "kesto-motor: error del motor de contenedores: variante=MotorNoDisponible (socket redactado)"
+                    );
                     tracing_error!(
                         "error del motor de contenedores: variante=MotorNoDisponible (socket redactado)"
                     );
@@ -919,8 +922,20 @@ fn fallo_de_docker(error: crate::docker::Error) -> RespuestaMotor {
                         "error del motor de contenedores: variante=MotorNoContesta (causa redactada)"
                     );
                 }
+                crate::docker::Error::SocketInexistente { .. } => {
+                    tracing_error!(
+                        "error del motor de contenedores: variante=SocketInexistente (socket redactado)"
+                    );
+                }
                 otro => {
-                    tracing_error!("error inesperado del motor de contenedores: {:?}", otro);
+                    eprintln!(
+                        "kesto-motor: error inesperado del motor de contenedores: variante={:?}",
+                        otro
+                    );
+                    tracing_error!(
+                        "error inesperado del motor de contenedores: variante={:?}",
+                        otro
+                    );
                 }
             }
             fallo(
