@@ -41,7 +41,7 @@ use bollard::container::{
     StartContainerOptions,
 };
 use bollard::exec::{CreateExecOptions, StartExecOptions, StartExecResults};
-use bollard::image::CreateImageOptions;
+use bollard::image::{CommitContainerOptions, CreateImageOptions};
 // Los dos modelos de la publicación de puertos viven en `models` —el reexport de la
 // biblioteca— y no en `container`: allí el nombre está **privado**, así que la ruta corta no
 // compila. Es la misma trampa que documenta `src/docker/cliente.rs` con la inspección del
@@ -294,6 +294,17 @@ pub fn resolver_imagen_sqlite(valor: Option<&str>) -> Result<String, String> {
     Ok(valor.to_owned())
 }
 
+/// Nombre de la imagen derivada que la batería prepara a partir de la imagen SQLite base.
+///
+/// La imagen base (p. ej. `docker.io/library/alpine:3.23`) puede no traer `sqlite3`, pero el
+/// auxiliar de copia lo necesita. La batería la deriva instalando `sqlite` y la etiqueta con un
+/// nombre estable para reutilizarla entre escenarios.
+fn imagen_derivada_sqlite(base: &str) -> String {
+    let trozo = base.rsplit('/').next().unwrap_or(base);
+    let etiqueta = trozo.replace(':', "-").replace('@', "-");
+    format!("localhost/kesto-e2e-sqlite-aux:{etiqueta}")
+}
+
 /// Un puerto libre de `127.0.0.1`.
 ///
 /// Se reserva y se suelta: lo que se le pide al sistema es un número que no esté ocupado
@@ -324,6 +335,14 @@ pub struct Receta<'a> {
     pub puerto: Option<(u16, u16)>,
     /// Fichero del host montado dentro: `(ruta del host, ruta del contenedor)`.
     pub montaje: Option<(&'a str, &'a str)>,
+    /// Si el montaje es solo-lectura (`true`) o lectura-escritura (`false`).
+    ///
+    /// Por defecto `true` cuando `montaje` es `Some`: los escenarios que sí copian o
+    /// restauran pero no necesitan escritura (porque el motor ya maneja la escritura
+    /// por exec) pueden dejarse en `true` y solo los que realmente necesiten escribir
+    /// dentro del contenedor (como el escenario SQLite que siembra/extrae por exec)
+    /// han de poner `false`.
+    pub montaje_solo_lectura: bool,
     /// Si el contenedor se declara **fuente de copia** para el motor.
     ///
     /// El motor solo crea `exec` en contenedores que llevan la etiqueta
@@ -515,6 +534,92 @@ impl Motor {
         Ok(())
     }
 
+    /// Se asegura de que la imagen del auxiliar SQLite trae `sqlite3`.
+    ///
+    /// El `.dump` de la extracción corre **dentro del contenedor auxiliar** creado desde
+    /// `KESTO_SQLITE_IMAGE` (`src/motor/servidor.rs`, `crear_auxiliar_sqlite`), así que esa
+    /// imagen ha de contener el binario `sqlite3`. La imagen base de la batería
+    /// (`docker.io/library/alpine:3.23`) es pelada y no lo trae. En vez de exigir otra imagen,
+    /// la batería deriva una a partir de la fijada: instala `sqlite` en un contenedor temporal
+    /// y lo confirma (`commit`) como `localhost/kesto-e2e-sqlite-aux:<tag>`. El resultado se
+    /// reutiliza si ya existe, así que no se reconstruye en cada escenario.
+    ///
+    /// # Errors
+    ///
+    /// Si la imagen base no se puede conseguir, si `apk` no puede instalar `sqlite` o si el
+    /// commit falla.
+    pub async fn asegurar_imagen_sqlite_con_binario(
+        &mut self,
+        imagen: &str,
+    ) -> Result<String, String> {
+        self.asegurar_imagen(imagen).await?;
+
+        let derivada = imagen_derivada_sqlite(imagen);
+
+        // Ya preparada: se reutiliza sin reconstruir.
+        if self.docker.inspect_image(&derivada).await.is_ok() {
+            return Ok(derivada);
+        }
+
+        let nombre = format!(
+            "kesto-e2e-sqlite-prep-{}",
+            &Uuid::new_v4().simple().to_string()[..8]
+        );
+        self.crear(Receta {
+            nombre: &nombre,
+            imagen,
+            cmd: &["sleep", "infinity"],
+            env: &[],
+            puerto: None,
+            montaje: None,
+            montaje_solo_lectura: true,
+            fuente_de_copia: false,
+        })
+        .await?;
+
+        let instalacion = self
+            .ejecutar(&nombre, &["apk", "add", "--no-cache", "sqlite"], &[])
+            .await;
+        let instalacion = match instalacion {
+            Ok(salida) if salida.codigo == 0 => salida,
+            Ok(salida) => {
+                let _ = self.borrar(&nombre).await;
+                return Err(format!(
+                    "no se pudo instalar `sqlite` en la imagen auxiliar `{imagen}` (código {}): {}{}",
+                    salida.codigo, salida.salida, salida.error
+                ));
+            }
+            Err(motivo) => {
+                let _ = self.borrar(&nombre).await;
+                return Err(motivo);
+            }
+        };
+        let _ = instalacion;
+
+        let (repo, tag) = derivada
+            .rsplit_once(':')
+            .unwrap_or((derivada.as_str(), "latest"));
+        let opciones = CommitContainerOptions {
+            container: nombre.clone(),
+            repo: repo.to_owned(),
+            tag: tag.to_owned(),
+            comment: "kesto e2e: alpine + sqlite3 para el auxiliar de copia".to_owned(),
+            author: String::new(),
+            pause: false,
+            changes: None::<String>,
+        };
+        let confirmacion = self
+            .docker
+            .commit_container(opciones, Config::<String>::default())
+            .await;
+        let _ = self.borrar(&nombre).await;
+        confirmacion.map_err(|causa| {
+            format!("no se pudo confirmar la imagen auxiliar SQLite `{derivada}`: {causa}")
+        })?;
+
+        Ok(derivada)
+    }
+
     /// Crea y arranca un contenedor, y se lo apunta para recogerlo al terminar.
     ///
     /// # Errors
@@ -535,9 +640,14 @@ impl Motor {
             mapa
         });
 
-        let montajes = receta
-            .montaje
-            .map(|(del_host, del_contenedor)| vec![format!("{del_host}:{del_contenedor}:ro,z")]);
+        let montajes = receta.montaje.map(|(del_host, del_contenedor)| {
+            let modo = if receta.montaje_solo_lectura {
+                "ro"
+            } else {
+                "rw"
+            };
+            vec![format!("{del_host}:{del_contenedor}:{modo},z")]
+        });
 
         // La etiqueta que deja dicho **qué proceso** creó el contenedor, que es lo único que
         // permite después distinguir los restos de una ejecución muerta de los contenedores de
@@ -1144,7 +1254,11 @@ impl Kesto {
     ///
     /// Si el motor no enlaza su socket IPC, o si el proceso no arranca o no llega a contestar
     /// la salud.
-    pub async fn arrancar(socket: &str, raiz_de_copias: &Path) -> Result<Self, String> {
+    pub async fn arrancar(
+        socket: &str,
+        raiz_de_copias: &Path,
+        imagen_sqlite: &str,
+    ) -> Result<Self, String> {
         let puerto = puerto_libre();
         let raiz = std::env::temp_dir().join(format!("kesto-e2e-binario-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&raiz)
@@ -1183,10 +1297,9 @@ impl Kesto {
         let motor_bin =
             std::env::var("KESTO_MOTOR_BIN").unwrap_or_else(|_| "target/debug/kesto-motor".into());
 
-        // Resuelve y reenvía KESTO_SQLITE_IMAGE al motor. Si falta o viene vacía,
-        // aborta la batería con motivo claro (igual que DOCKER_HOST).
-        let sqlite_imagen =
-            resolver_imagen_sqlite(std::env::var("KESTO_SQLITE_IMAGE").ok().as_deref())?;
+        // La imagen del auxiliar SQLite la resuelve y prepara el mundo (garantiza que trae
+        // `sqlite3`); aquí solo se reenvía al motor tal cual.
+        let sqlite_imagen = imagen_sqlite.to_owned();
         let mut motor = Command::new(&motor_bin)
             .env_clear()
             .env(ENV_DOCKER_HOST, socket)
@@ -1784,6 +1897,7 @@ impl Mundo {
                         .expect("la ruta de la configuración del S3 es UTF-8"),
                     "/etc/seaweedfs/s3.json",
                 )),
+                montaje_solo_lectura: true,
                 // El servidor S3 **no** es fuente de copia: no se copia ni se restaura en él, así
                 // que no lleva la etiqueta y el motor no le crearía ningún `exec`.
                 fuente_de_copia: false,
@@ -1817,10 +1931,22 @@ impl Mundo {
             cubos.salida
         );
 
+        // Prepara la imagen del auxiliar SQLite: si la fijada (`KESTO_SQLITE_IMAGE`) no trae
+        // `sqlite3`, la batería deriva una que sí lo trae (`apk add --no-cache sqlite`) y la
+        // confirma como imagen local. El motor recibe esa imagen preparada, así que el auxiliar
+        // de copia puede ejecutar `sqlite3 .dump` sin depender de que la base lo traiga.
+        let imagen_sqlite_base =
+            resolver_imagen_sqlite(std::env::var("KESTO_SQLITE_IMAGE").ok().as_deref())
+                .unwrap_or_else(|motivo| panic!("{motivo}"));
+        let imagen_sqlite = motor
+            .asegurar_imagen_sqlite_con_binario(&imagen_sqlite_base)
+            .await
+            .unwrap_or_else(|motivo| panic!("{motivo}"));
+
         // El binario, contra el mismo socket del motor. Y sin proveedor de identidad: modo de
         // desarrollo, donde toda la API está abierta.
         let socket = motor.socket().to_owned();
-        let kesto = Kesto::arrancar(&socket, &raiz)
+        let kesto = Kesto::arrancar(&socket, &raiz, &imagen_sqlite)
             .await
             .unwrap_or_else(|motivo| panic!("{motivo}"));
 

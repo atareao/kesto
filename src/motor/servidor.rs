@@ -874,7 +874,7 @@ fn fallo(clase: ClaseFallo, mensaje: &str, status_code: Option<u16>) -> Respuest
 /// llevar fragmentos de una URL con credenciales. Nada de eso puede cruzar el
 /// canal hacia la API: se envía la familia del fallo, el código HTTP cuando lo
 /// hay y un mensaje fijo que no interpola la causa.
-fn fallo_de_docker(error: crate::docker::Error) -> RespuestaMotor {
+pub(crate) fn fallo_de_docker(error: crate::docker::Error) -> RespuestaMotor {
     match error {
         crate::docker::Error::MotorContesta { status_code, .. } => fallo(
             ClaseFallo::Contenedor,
@@ -910,9 +910,6 @@ fn fallo_de_docker(error: crate::docker::Error) -> RespuestaMotor {
             // No registrar socket ni URLs con credenciales en el registro.
             match &error {
                 crate::docker::Error::MotorNoDisponible { .. } => {
-                    eprintln!(
-                        "kesto-motor: error del motor de contenedores: variante=MotorNoDisponible (socket redactado)"
-                    );
                     tracing_error!(
                         "error del motor de contenedores: variante=MotorNoDisponible (socket redactado)"
                     );
@@ -928,10 +925,6 @@ fn fallo_de_docker(error: crate::docker::Error) -> RespuestaMotor {
                     );
                 }
                 otro => {
-                    eprintln!(
-                        "kesto-motor: error inesperado del motor de contenedores: variante={:?}",
-                        otro
-                    );
                     tracing_error!(
                         "error inesperado del motor de contenedores: variante={:?}",
                         otro

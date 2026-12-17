@@ -809,4 +809,38 @@ mod tests {
             "el arranque falló pero dejó el esquema a medias: {tablas:?}"
         );
     }
+
+    /// El registro de un `SocketInexistente` redacta la ruta: nombra la variante pero no publica
+    /// el socket, que es un dato de la configuración del despliegue.
+    #[cfg(feature = "motor")]
+    #[test]
+    fn fallo_de_docker_no_registra_la_ruta_del_socket_inexistente() {
+        use crate::ipc::RespuestaMotor;
+        use crate::motor::servidor::fallo_de_docker;
+
+        let (buffer, _guardia) = crate::test_support::capturar_log();
+        let ruta_falsa = "/tmp/ruta-secreta-que-no-debe-aparecer.sock";
+
+        let respuesta = fallo_de_docker(crate::docker::Error::SocketInexistente {
+            socket: ruta_falsa.to_owned(),
+        });
+
+        let RespuestaMotor::Fallo { mensaje, .. } = respuesta else {
+            panic!("esperábamos un fallo del contrato");
+        };
+        assert!(
+            !mensaje.contains(ruta_falsa),
+            "la respuesta IPC publicó la ruta del socket: {mensaje}"
+        );
+
+        let registro = buffer.texto();
+        assert!(
+            !registro.contains(ruta_falsa),
+            "el registro publicó la ruta del socket: {registro}"
+        );
+        assert!(
+            registro.contains("SocketInexistente"),
+            "el registro debe nombrar la variante redactada, got: {registro}"
+        );
+    }
 }
