@@ -2496,7 +2496,7 @@ mod tests {
             respuesta.is_err(),
             "debe fallar cuando la variable está ausente"
         );
-        let err = respuesta.unwrap();
+        let err = respuesta.unwrap_err();
         assert!(
             err.contains("KESTO_SQLITE_IMAGE"),
             "el motivo debe nombrar KESTO_SQLITE_IMAGE, got: {err}"
@@ -2510,7 +2510,7 @@ mod tests {
             respuesta.is_err(),
             "debe fallar cuando la variable está vacía"
         );
-        let err = respuesta.unwrap();
+        let err = respuesta.unwrap_err();
         assert!(
             err.contains("KESTO_SQLITE_IMAGE"),
             "el motivo debe nombrar KESTO_SQLITE_IMAGE, got: {err}"
@@ -2524,7 +2524,7 @@ mod tests {
             respuesta.is_err(),
             "debe fallar cuando la variable solo tiene espacios"
         );
-        let err = respuesta.unwrap();
+        let err = respuesta.unwrap_err();
         assert!(
             err.contains("KESTO_SQLITE_IMAGE"),
             "el motivo debe nombrar KESTO_SQLITE_IMAGE, got: {err}"
