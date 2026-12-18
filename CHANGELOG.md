@@ -1,4 +1,9 @@
 # Changelog
+## [0.28.2] - 2026-12-18
+
+### Bug Fixes
+
+- Restaura checksum de migración 0009 y añade 0012 para scope create
 ## [0.28.1] - 2026-12-17
 
 ### Bug Fixes
@@ -12,6 +17,10 @@
 - Artefactos OpenSpec, plan y feature doc del issue #289
 - Cierre del issue #289 — plan completado y checkboxes finales
 - Archiva el change OpenSpec diagnostico-motor-e2e en specs/
+
+### Miscellaneous Tasks
+
+- Release v0.28.1
 
 ### Testing
 

@@ -2360,7 +2360,7 @@ dependencies = [
 
 [[package]]
 name = "kesto"
-version = "0.28.1"
+version = "0.28.2"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -2400,7 +2400,7 @@ dependencies = [
 
 [[package]]
 name = "kesto-mcp"
-version = "0.28.1"
+version = "0.28.2"
 dependencies = [
  "axum",
  "http",
