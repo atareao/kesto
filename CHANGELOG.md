@@ -1,9 +1,18 @@
 # Changelog
+## [0.28.3] - 2026-12-18
+
+### Bug Fixes
+
+- Añade migración 0012 faltante en el árbol (fix #292)
 ## [0.28.2] - 2026-12-18
 
 ### Bug Fixes
 
 - Restaura checksum de migración 0009 y añade 0012 para scope create
+
+### Miscellaneous Tasks
+
+- Release v0.28.2
 ## [0.28.1] - 2026-12-17
 
 ### Bug Fixes
