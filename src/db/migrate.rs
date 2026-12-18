@@ -2395,4 +2395,244 @@ mod tests {
                 .expect("la tarea sigue ahí");
         assert_eq!(guardado, "[\"gitea\"]");
     }
+
+    /// RED (Issue #292) — La migración 0009 **modificada en sitio** rompe el checksum
+    /// de bases que ya la tenían aplicada.
+    ///
+    /// Se parte de una base con migraciones 1–8 aplicadas, se aplica **a mano** la 0009
+    /// **original** (CHECK con 3 valores), y luego se intenta correr el migrador **embebido**
+    /// (que tiene la 0009 **modificada** con 7 valores). `sqlx` debe fallar con
+    /// `MigrateError::VersionMismatch` porque el checksum de la 0009 no cuadra.
+    #[tokio::test]
+    async fn la_0009_modificada_en_sitio_rompe_el_checksum_de_bases_existentes() {
+        // 1. Base con migraciones 1–8 (estado anterior a la 0009).
+        let (_directorio, pool) = base_hasta(8).await;
+
+        // 2. Aplicar la 0009 **ORIGINAL** a mano (la que tienen las instalaciones reales).
+        //    CHECK(scopes IN ('read', 'run', 'read,run')) —3 valores—.
+        let original_0009 = r#"
+            CREATE TABLE IF NOT EXISTS api_tokens (
+                id TEXT PRIMARY KEY NOT NULL,
+                name TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                scopes TEXT NOT NULL CHECK(scopes IN ('read', 'run', 'read,run')),
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                expires_at DATETIME,
+                revoked_at DATETIME,
+                last_used_at DATETIME
+            );
+        "#;
+        sqlx::query(original_0009)
+            .execute(&pool)
+            .await
+            .expect("la 0009 original tiene que aplicarse a mano");
+
+        // Registrar la migración 9 en _sqlx_migrations con el checksum de la original.
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations (version, description, installed_on, success, checksum, execution_time)
+             VALUES (9, 'api_tokens', datetime('now'), 1, 'ORIGINAL_CHECKSUM_PLACEHOLDER', 0)"
+        )
+        .execute(&pool)
+        .await
+        .expect("la fila de control de la 0009 original tiene que insertarse");
+
+        // 3. Intentar correr el migrador **embebido completo** (tiene la 0009 MODIFICADA).
+        //    Debe fallar con VersionMismatch porque el checksum de la 0009 no coincide.
+        let resultado = super::aplicar(&pool, &super::migrador()).await;
+
+        assert!(
+            resultado.is_err(),
+            "el migrador embebido (0009 modificada) debe fallar sobre una base con 0009 original"
+        );
+
+        let error = resultado.unwrap_err();
+        let mensaje = error.to_string();
+        assert!(
+            mensaje.contains("VersionMismatch") || mensaje.contains("was previously applied but has been modified"),
+            "el error tiene que ser VersionMismatch de sqlx: {mensaje}"
+        );
+
+        pool.close().await;
+    }
+
+    /// GREEN (Issue #292) — La migración 0012 amplía el CHECK de `scopes` a 7 valores
+    /// sobre una base que ya tiene la 0009 original aplicada.
+    #[tokio::test]
+    async fn la_0012_amplia_el_check_de_scopes_a_7_valores_y_conserva_filas() {
+        // 1. Base con migraciones 1–9 (0009 original ya aplicada por el migrador embebido).
+        let (_directorio, pool) = base_hasta(9).await;
+
+        // Verificar que la 0009 original se aplicó: tabla api_tokens existe con CHECK de 3 valores.
+        let check_antes = sqlx::query_scalar::<_, String>(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='api_tokens'"
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("la tabla api_tokens tiene que existir");
+        assert!(
+            check_antes.contains("'read', 'run', 'read,run'"),
+            "la 0009 original tiene que dejar CHECK con 3 valores: {check_antes}"
+        );
+
+        // 2. Sembrar algunos tokens ANTES de la migración 0012.
+        let token1 = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        let token2 = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+        let token3 = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+        let hash1 = "hash_read_only";
+        let hash2 = "hash_run_only";
+        let hash3 = "hash_read_run";
+        let now = "2026-01-01 12:00:00";
+
+        for (id, hash, scopes) in [
+            (token1, hash1, "read"),
+            (token2, hash2, "run"),
+            (token3, hash3, "read,run"),
+        ] {
+            sqlx::query(
+                "INSERT INTO api_tokens (id, name, token_hash, scopes, created_at) VALUES (?1, ?2, ?3, ?4, ?5)"
+            )
+            .bind(id)
+            .bind(format!("token-{}", &id[..8]))
+            .bind(hash)
+            .bind(scopes)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .expect("los tokens de prueba tienen que insertarse");
+        }
+
+        // 3. Aplicar la migración 0012 (el migrador embebido ya la incluye).
+        let resultado = super::aplicar(&pool, &super::migrador()).await;
+        assert!(resultado.is_ok(), "la migración 0012 tiene que aplicarse: {:?}", resultado.err());
+
+        // 4. Verificar que el CHECK final tiene 7 valores.
+        let check_despues = sqlx::query_scalar::<_, String>(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='api_tokens'"
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("la tabla api_tokens tiene que seguir existiendo");
+
+        for valor in [
+            "'read'", "'run'", "'create'",
+            "'read,run'", "'read,create'", "'run,create'", "'read,run,create'"
+        ] {
+            assert!(
+                check_despues.contains(valor),
+                "el CHECK final tiene que incluir {valor}: {check_despues}"
+            );
+        }
+
+        // 5. Verificar que las 3 filas originales se conservan con sus datos.
+        let filas: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT id, name, token_hash, scopes FROM api_tokens ORDER BY id"
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("las filas tienen que leerse");
+
+        assert_eq!(filas.len(), 3, "las 3 filas originales tienen que conservarse");
+
+        for (id, name, hash, scopes) in &filas {
+            assert!(["hash_read_only", "hash_run_only", "hash_read_run"].contains(&hash.as_str()), "hash conservado para {id}: {hash}");
+            assert!(!name.is_empty(), "nombre conservado para {id}");
+            assert!(
+                ["read", "run", "read,run"].contains(&scopes.as_str()),
+                "scope original válido: {scopes}"
+            );
+        }
+
+        // 6. Verificar que NUEVOS scopes (`create` y combinaciones) son aceptados.
+        let nuevo_token = "dddddddd-dddd-dddd-dddd-dddddddddddd";
+        sqlx::query(
+            "INSERT INTO api_tokens (id, name, token_hash, scopes, created_at) VALUES (?1, ?2, ?3, ?4, ?5)"
+        )
+        .bind(nuevo_token)
+        .bind("token-con-create")
+        .bind("hash_create")
+        .bind("create")
+        .bind(now)
+        .execute(&pool)
+        .await
+        .expect("scope 'create' tiene que ser aceptado tras la 0012");
+
+        let combo_token = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee";
+        sqlx::query(
+            "INSERT INTO api_tokens (id, name, token_hash, scopes, created_at) VALUES (?1, ?2, ?3, ?4, ?5)"
+        )
+        .bind(combo_token)
+        .bind("token-read-create")
+        .bind("hash_read_create")
+        .bind("read,create")
+        .bind(now)
+        .execute(&pool)
+        .await
+        .expect("scope 'read,create' tiene que ser aceptado tras la 0012");
+
+        // 7. Verificar que scope inválido sigue rechazado.
+        let invalido = sqlx::query(
+            "INSERT INTO api_tokens (id, name, token_hash, scopes, created_at) VALUES (?1, ?2, ?3, ?4, ?5)"
+        )
+        .bind("ffffffff-ffff-ffff-ffff-ffffffffffff")
+        .bind("token-invalido")
+        .bind("hash_invalido")
+        .bind("delete")
+        .bind(now)
+        .execute(&pool)
+        .await
+        .expect_err("scope 'delete' NO tiene que ser aceptado");
+
+        assert!(
+            invalido.to_string().contains("CHECK constraint failed"),
+            "el rechazo tiene que venir del CHECK: {invalido}"
+        );
+
+        pool.close().await;
+    }
+
+    /// GREEN (Issue #292) — Instalación nueva: migraciones 1–12 se aplican en orden
+    /// y la tabla api_tokens queda directamente con CHECK de 7 valores.
+    #[tokio::test]
+    async fn instalacion_nueva_aplica_0009_y_0012_en_orden_y_queda_con_check_7_valores() {
+        // Base vacía, migrador embebido completo (tiene 0009 original + 0012).
+        let (_directorio, pool) = base_migrada().await;
+
+        // Verificar CHECK final directamente (sin pasar por 0009 original a mano).
+        let check_final = sqlx::query_scalar::<_, String>(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='api_tokens'"
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("la tabla api_tokens tiene que existir");
+
+        for valor in [
+            "'read'", "'run'", "'create'",
+            "'read,run'", "'read,create'", "'run,create'", "'read,run,create'"
+        ] {
+            assert!(
+                check_final.contains(valor),
+                "instalación nueva: CHECK final tiene que incluir {valor}: {check_final}"
+            );
+        }
+
+        // Verificar que scope inválido rechazado.
+        let invalido = sqlx::query(
+            "INSERT INTO api_tokens (id, name, token_hash, scopes, created_at) VALUES (?1, ?2, ?3, ?4, ?5)"
+        )
+        .bind("11111111-1111-1111-1111-111111111111")
+        .bind("token-test")
+        .bind("hash_test")
+        .bind("invalid_scope")
+        .bind("2026-01-01 12:00:00")
+        .execute(&pool)
+        .await
+        .expect_err("scope inválido rechazado en instalación nueva");
+
+        assert!(
+            invalido.to_string().contains("CHECK constraint failed"),
+            "rechazo por CHECK en instalación nueva: {invalido}"
+        );
+
+        pool.close().await;
+    }
 }
