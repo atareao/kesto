@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS api_tokens (
     id TEXT PRIMARY KEY NOT NULL,            -- UUIDv4
     name TEXT NOT NULL,
     token_hash TEXT NOT NULL UNIQUE,         -- SHA-256 del valor en claro, en base64; nunca el valor
-    scopes TEXT NOT NULL CHECK(scopes IN ('read', 'run', 'create', 'read,run', 'read,create', 'run,create', 'read,run,create')),
+    scopes TEXT NOT NULL CHECK(scopes IN ('read', 'run', 'read,run')),
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     expires_at DATETIME,                     -- NULL: no caduca
     revoked_at DATETIME,                     -- NULL: en vigor
