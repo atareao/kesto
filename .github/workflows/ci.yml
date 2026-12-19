@@ -95,7 +95,7 @@ jobs:
           components: rustfmt, clippy
 
       - name: Install cargo-deny
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
         with:
           tool: cargo-deny
 
@@ -130,7 +130,7 @@ jobs:
       # (de ahí el orden), y la ruta del lockfile se elige en la expresión para no
       # apuntar nunca a un lockfile que no existe.
       - name: Setup Node 24
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "24"
           cache: ${{ needs.preflight.outputs.ui_pm }}
